@@ -6,7 +6,7 @@ import random
 import traceback
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from camoufox.sync_api import Camoufox
+from patchright.sync_api import sync_playwright
 
 CLP = os.getenv("CLP", "024-40800-01")
 FECHA_ISO = os.getenv("FECHA_CONSULTA") or datetime.now(ZoneInfo("America/Lima")).strftime("%Y-%m-%d")
@@ -25,7 +25,7 @@ def save_json(path, data):
 
 def safe_debug(page, reason):
     print(f"[DEBUG] Guardando evidencia: {reason}")
-    meta = {"reason": reason, "url": None, "title": None, "text_preview": None}
+    meta = {"reason": reason, "url": None, "title": None, "ready_state": None, "text_preview": None}
     try:
         meta["url"] = page.url
     except Exception as e:
@@ -35,12 +35,16 @@ def safe_debug(page, reason):
     except Exception as e:
         meta["title_error"] = str(e)
     try:
+        meta["ready_state"] = page.evaluate("() => document.readyState")
+    except Exception as e:
+        meta["ready_state_error"] = str(e)
+    try:
         meta["text_preview"] = page.locator("body").inner_text(timeout=3000)[:1500]
     except Exception as e:
         meta["text_error"] = str(e)
     save_json("debug_meta.json", meta)
     try:
-        page.screenshot(path="debug_error.png", full_page=True, timeout=5000)
+        page.screenshot(path="debug_error.png", full_page=True, timeout=8000)
     except Exception as e:
         print(f"[DEBUG] Screenshot falló: {e}")
     try:
@@ -90,7 +94,6 @@ def try_click_turnstile(page):
             box = iframe.bounding_box()
             if box:
                 human_move(page)
-                # Turnstile suele tener el checkbox en la zona izquierda/centro
                 x = box["x"] + box["width"] * random.uniform(0.15, 0.45)
                 y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
                 page.mouse.move(x, y, steps=random.randint(8, 20))
@@ -117,7 +120,7 @@ def try_click_turnstile(page):
     except Exception as e:
         print(f"[TS] Error con .cf-turnstile: {e}")
 
-    # 3) Checkbox dentro del frame de Turnstile (si es accesible)
+    # 3) Checkbox dentro del frame de Turnstile
     try:
         fl = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
         cb = fl.locator('input[type="checkbox"]').first
@@ -132,20 +135,42 @@ def try_click_turnstile(page):
 
 
 def main():
-    print(f"[INFO] Iniciando prueba CMTD | CLP={CLP} | Fecha={FECHA_ISO} | Proxy={PROXY_URL}")
+    print(f"[INFO] Iniciando prueba CMTD (Chromium/Patchright) | CLP={CLP} | Fecha={FECHA_ISO} | Proxy={PROXY_URL}")
 
-    camoufox_kwargs = dict(
-        headless=False,
-        os="windows",
-        humanize=True,
-        locale="es-PE",
-        geoip=True,
-    )
-    if PROXY_URL:
-        camoufox_kwargs["proxy"] = {"server": PROXY_URL}
+    with sync_playwright() as p:
+        launch_args = [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+            "--window-size=1366,768",
+            # WebGL por software (SwiftShader) para que Turnstile no pierda el contexto
+            "--enable-webgl",
+            "--ignore-gpu-blocklist",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--enable-unsafe-swiftshader",
+        ]
 
-    with Camoufox(**camoufox_kwargs) as browser:
-        context = browser.new_context(viewport={"width": 1366, "height": 768})
+        browser = p.chromium.launch(headless=False, args=launch_args)
+
+        context_kwargs = dict(
+            viewport={"width": 1366, "height": 768},
+            locale="es-PE",
+            timezone_id="America/Lima",
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        if PROXY_URL:
+            context_kwargs["proxy"] = {"server": PROXY_URL}
+
+        context = browser.new_context(**context_kwargs)
+
+        # Init script extra anti-detección mínima
+        context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            window.chrome = window.chrome || { runtime: {} };
+            Object.defineProperty(navigator, 'languages', { get: () => ['es-PE', 'es', 'en'] });
+        """)
+
         page = context.new_page()
 
         page.on("console", lambda msg: console_logs.append(f"{msg.type}: {msg.text}"))
@@ -168,28 +193,43 @@ def main():
 
         page.on("response", on_response)
 
-        # ---------- Carga inicial con wait_until="commit" y polling ----------
+        # ---------- Carga inicial con polling y diagnóstico ----------
         form_ready = False
         last_click_ts = 0
 
         for attempt in range(1, 4):
-            print(f"[INFO] Intento de carga {attempt}/3 (wait_until=commit)...")
+            print(f"[INFO] Intento de carga {attempt}/3...")
             try:
                 page.goto(URL, wait_until="commit", timeout=60000)
             except Exception as e:
                 print(f"[WARN] goto falló en intento {attempt}: {e}")
 
-            deadline = time.time() + 75
+            deadline = time.time() + 80
+            last_report = 0
+
             while time.time() < deadline:
                 if has_form(page):
                     form_ready = True
                     print("[INFO] Formulario detectado (input[type=date]).")
                     break
 
+                if time.time() - last_report > 8:
+                    last_report = time.time()
+                    try:
+                        ready = page.evaluate("() => document.readyState")
+                        title = page.title()
+                        cf_frames = page.locator('iframe[src*="challenges.cloudflare.com"]').count()
+                        token = get_turnstile_token(page)
+                        print(
+                            f"[POLL] readyState={ready} | title={title!r} | "
+                            f"cf_iframes={cf_frames} | token_len={len(token)} | url={page.url}"
+                        )
+                    except Exception as e:
+                        print(f"[POLL] Error leyendo estado: {e}")
+
                 token = get_turnstile_token(page)
                 if token and len(token) > 10:
                     print("[INFO] Token Turnstile presente (>10).")
-                    # Seguir esperando a que el formulario esté listo
                 elif time.time() - last_click_ts > 6:
                     if try_click_turnstile(page):
                         last_click_ts = time.time()
@@ -201,27 +241,15 @@ def main():
             if form_ready:
                 break
 
-            try:
-                print(f"[WARN] Formulario no detectado. URL actual: {page.url}")
-                print(f"[WARN] Título: {page.title()!r}")
-            except Exception as e:
-                print(f"[WARN] No se pudo leer título/url: {e}")
-
-            # Ver si hay iframe de Turnstile
-            try:
-                cf_count = page.locator('iframe[src*="challenges.cloudflare.com"]').count()
-                print(f"[DEBUG] iframes Cloudflare visibles en DOM: {cf_count}")
-            except Exception:
-                pass
-
             if attempt < 3:
-                print("[INFO] Esperando 10s y reintentando...")
-                page.wait_for_timeout(10000)
+                print("[INFO] Esperando 8s y reintentando...")
+                page.wait_for_timeout(8000)
 
         if not form_ready:
             save_json("nav_log.json", nav_log)
             save_json("console_logs.json", console_logs)
             safe_debug(page, "No se cargó el formulario tras 3 intentos")
+            browser.close()
             raise RuntimeError("No cargó el formulario tras 3 intentos")
 
         # ---------- Rellenar inputs con setter nativo (React) ----------
@@ -248,6 +276,7 @@ def main():
         if "NO_INPUTS" in str(res):
             save_json("nav_log.json", nav_log)
             safe_debug(page, "NO_INPUTS al rellenar")
+            browser.close()
             raise RuntimeError("No se encontraron inputs de código/fecha")
 
         # ---------- Esperar token Turnstile + botón habilitado ----------
@@ -292,6 +321,7 @@ def main():
             save_json("nav_log.json", nav_log)
             save_json("console_logs.json", console_logs)
             safe_debug(page, "Turnstile no resolvió o botón no se habilitó en 90s")
+            browser.close()
             raise RuntimeError("No se pudo pasar Turnstile / habilitar Consultar")
 
         # ---------- Esperar respuestas de los 5 endpoints ----------
@@ -303,7 +333,7 @@ def main():
             page.wait_for_timeout(1000)
 
         try:
-            page.screenshot(path="debug.png", full_page=True, timeout=5000)
+            page.screenshot(path="debug.png", full_page=True, timeout=8000)
         except Exception as e:
             print(f"[WARN] screenshot final falló: {e}")
 
@@ -334,6 +364,8 @@ def main():
         else:
             print("[ERROR] No se capturó 'lugarproduccion' con la ficha.")
         print(f"Semanas MTD capturadas: {len(resumen['mtd_semanas'])}")
+
+        browser.close()
 
 
 if __name__ == "__main__":
