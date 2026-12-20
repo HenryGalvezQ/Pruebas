@@ -1,0 +1,58 @@
+name: Test CMTD scraper (Datacenter IP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      clp:
+        description: "Código de Lugar de Producción"
+        required: true
+        default: "024-40800-01"
+
+jobs:
+  test-cmtd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies (Xvfb + libs Firefox)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            xvfb libgtk-3-0 libdbus-glib-1-2 libxt6 libx11-xcb1 \
+            libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 \
+            libasound2 libpangocairo-1.0-0 libatk1.0-0 libcups2 \
+            libdrm2 libxkbcommon0 libatspi2.0-0 fonts-liberation
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download Camoufox browser
+        run: |
+          python -m camoufox fetch
+
+      - name: Run scraper under Xvfb
+        env:
+          CLP: ${{ inputs.clp }}
+        run: |
+          xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper.py
+
+      - name: Upload evidence artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmtd-test-output
+          path: |
+            resultado.json
+            raw_captured.json
+            debug.png
+            console_logs.json
