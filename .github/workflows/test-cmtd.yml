@@ -68,16 +68,20 @@ jobs:
 
       - name: Start WARP in SOCKS5 proxy mode
         run: |
-          sudo systemctl start warp-svc || (sudo warp-svc >/tmp/warp-svc.log 2>&1 &)
-          sleep 4
+          sudo systemctl start warp-svc || (sudo warp-svc > /tmp/warp-svc.log 2>&1 &)
+          sleep 5
           warp-cli --accept-tos registration new || true
           warp-cli --accept-tos mode proxy
           warp-cli --accept-tos connect
-          sleep 6
+          sleep 10
           warp-cli --accept-tos status
-          echo "--- Verificando salida WARP ---"
-          curl -s --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | tee /tmp/warp_trace.txt
-          grep -q "warp=on" /tmp/warp_trace.txt || (echo "WARP no conectó"; cat /tmp/warp-svc.log; exit 1)
+
+      - name: Verify WARP proxy works
+        run: |
+          curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
+          echo "--- WARP TRACE ---"
+          cat /tmp/trace.txt || true
+          grep -q "warp=on" /tmp/trace.txt || (echo "WARP proxy NO activo"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
 
       - name: Install Python dependencies
         run: |
