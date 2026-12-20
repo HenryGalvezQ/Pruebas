@@ -15,21 +15,23 @@ URL = "https://cmtd.senasa.gob.pe/consulta-lp/mtd"
 captured = {}
 console_logs = []
 
+
 def save_json(path, data):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+
 
 def safe_debug(page, reason):
     print(f"[DEBUG] Guardando evidencia: {reason}")
     meta = {"reason": reason, "url": None, "title": None, "text_preview": None}
     try:
         meta["url"] = page.url
-    except Exception:
-        pass
+    except Exception as e:
+        meta["url_error"] = str(e)
     try:
         meta["title"] = page.title()
-    except Exception:
-        pass
+    except Exception as e:
+        meta["title_error"] = str(e)
     try:
         meta["text_preview"] = page.locator("body").inner_text(timeout=3000)[:1500]
     except Exception as e:
@@ -45,14 +47,16 @@ def safe_debug(page, reason):
     except Exception as e:
         print(f"[DEBUG] content() falló: {e}")
 
+
 def main():
     print(f"[INFO] Iniciando prueba CMTD | CLP={CLP} | Fecha={FECHA_ISO} | Proxy={PROXY_URL}")
+
     camoufox_kwargs = dict(
         headless=False,
         os="windows",
         humanize=True,
         locale="es-PE",
-        geoip=False,
+        geoip=True,
     )
     if PROXY_URL:
         camoufox_kwargs["proxy"] = {"server": PROXY_URL}
@@ -77,18 +81,45 @@ def main():
 
         page.on("response", on_response)
 
-        print("[INFO] Navegando a CMTD...")
-        page.goto(URL, wait_until="domcontentloaded", timeout=90000)
+        form_ready = False
+        for attempt in range(1, 4):
+            print(f"[INFO] Intento de carga {attempt}/3 ...")
+            try:
+                page.goto(URL, wait_until="domcontentloaded", timeout=90000)
+            except Exception as e:
+                print(f"[WARN] goto falló en intento {attempt}: {e}")
 
-        # Esperar a que React monte el formulario (input date + hidden turnstile)
-        print("[INFO] Esperando formulario...")
-        try:
-            page.wait_for_selector('input[type="date"]', timeout=60000)
-        except Exception:
-            safe_debug(page, "No apareció input[type=date] en 60s")
-            raise RuntimeError("No cargó el formulario (posible bloqueo Cloudflare o WARP fallido)")
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=30000)
+            except Exception:
+                pass
 
-        # Rellenar usando JS (setter nativo + eventos) como en la app Android
+            # Detectar challenge vs formulario
+            try:
+                page.wait_for_selector('input[type="date"]', timeout=25000, state="attached")
+                form_ready = True
+                print("[INFO] Formulario detectado (input[type=date]).")
+                break
+            except Exception:
+                try:
+                    title = page.title()
+                except Exception:
+                    title = "<timeout>"
+                print(f"[WARN] Formulario no detectado. Título actual: {title!r}")
+                try:
+                    html_head = page.content()[:500]
+                except Exception as e:
+                    html_head = f"<no content: {e}>"
+                print(f"[DEBUG] HTML head: {html_head!r}")
+
+                if attempt < 3:
+                    print("[INFO] Esperando 10s y reintentando...")
+                    page.wait_for_timeout(10000)
+
+        if not form_ready:
+            safe_debug(page, "No se cargó el formulario tras 3 intentos")
+            raise RuntimeError("No cargó el formulario tras 3 intentos (posible bloqueo Cloudflare o WARP fallido)")
+
         fill_js = """
         (function(code, date){
           var setVal = function(el, v){
@@ -113,7 +144,6 @@ def main():
             safe_debug(page, "NO_INPUTS al rellenar")
             raise RuntimeError("No se encontraron inputs de código/fecha")
 
-        # Poll Turnstile token + click Consultar
         click_js = """
         (function(){
           var t = document.querySelector('input[name="cf-turnstile-response"]');
@@ -129,7 +159,11 @@ def main():
         deadline = time.time() + 75
         clicked = False
         while time.time() < deadline:
-            st = page.evaluate(click_js)
+            try:
+                st = page.evaluate(click_js)
+            except Exception as e:
+                print(f"[WARN] Error evaluando Turnstile/click: {e}")
+                st = "WAIT_TOKEN"
             if st == "CLICKED":
                 clicked = True
                 print("[INFO] Botón Consultar pulsado.")
@@ -140,10 +174,9 @@ def main():
             safe_debug(page, "Turnstile no resolvió o botón no se habilitó en 75s")
             raise RuntimeError("No se pudo pasar Turnstile / habilitar Consultar")
 
-        # Esperar los 5 endpoints
         start = time.time()
         needed = {"lugarproduccion", "mtd", "certificado", "trampa", "controllegal"}
-        while time.time() - start < 45:
+        while time.time() - start < 60:
             if needed.issubset(captured.keys()):
                 break
             page.wait_for_timeout(1000)
@@ -155,7 +188,6 @@ def main():
         save_json("console_logs.json", console_logs)
         save_json("raw_captured.json", captured)
 
-        # Consolidar
         resumen = {
             "clp": CLP,
             "fecha_consulta": FECHA_ISO,
@@ -179,6 +211,7 @@ def main():
         else:
             print("[ERROR] No se capturó 'lugarproduccion' con la ficha.")
         print(f"Semanas MTD capturadas: {len(resumen['mtd_semanas'])}")
+
 
 if __name__ == "__main__":
     try:
