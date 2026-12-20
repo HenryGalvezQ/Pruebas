@@ -1,2 +1,2 @@
-camoufox[geoip]==0.4.11
+patchright>=1.49.0
 requests==2.32.3
