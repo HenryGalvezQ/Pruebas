@@ -3,6 +3,7 @@ import re
 import json
 import time
 import random
+import shutil
 import traceback
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -71,6 +72,17 @@ def get_turnstile_token(page):
         return ""
 
 
+def is_button_enabled(page):
+    try:
+        return page.evaluate("""() => {
+            const b = Array.from(document.querySelectorAll('button'))
+                .find(x => /consultar/i.test(x.textContent || ''));
+            return !!(b && !b.disabled);
+        }""")
+    except Exception:
+        return False
+
+
 def human_move(page):
     try:
         vp = page.viewport_size or {"width": 1366, "height": 768}
@@ -86,8 +98,7 @@ def human_move(page):
 
 
 def try_click_turnstile(page):
-    """Intenta pulsar el widget/checkbox de Turnstile de forma humanizada."""
-    # 1) Iframe de Cloudflare challenges
+    """Clic humanizado en el widget/checkbox de Turnstile si está presente."""
     try:
         iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first
         if iframe.count() > 0 and iframe.is_visible():
@@ -104,7 +115,6 @@ def try_click_turnstile(page):
     except Exception as e:
         print(f"[TS] Error con iframe: {e}")
 
-    # 2) Contenedor .cf-turnstile
     try:
         cf_box = page.locator('.cf-turnstile').first
         if cf_box.count() > 0 and cf_box.is_visible():
@@ -120,7 +130,6 @@ def try_click_turnstile(page):
     except Exception as e:
         print(f"[TS] Error con .cf-turnstile: {e}")
 
-    # 3) Checkbox dentro del frame de Turnstile
     try:
         fl = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
         cb = fl.locator('input[type="checkbox"]').first
@@ -135,42 +144,33 @@ def try_click_turnstile(page):
 
 
 def main():
-    print(f"[INFO] Iniciando prueba CMTD (Chromium/Patchright) | CLP={CLP} | Fecha={FECHA_ISO} | Proxy={PROXY_URL}")
+    print(f"[INFO] Iniciando prueba CMTD (Chrome limpio/Patchright) | CLP={CLP} | Fecha={FECHA_ISO} | Proxy={PROXY_URL}")
 
     with sync_playwright() as p:
+        # Flags mínimos necesarios para contenedor. Nada de SwiftShader/WebGL.
         launch_args = [
             "--no-sandbox",
             "--disable-dev-shm-usage",
-            "--disable-blink-features=AutomationControlled",
-            "--window-size=1366,768",
-            # WebGL por software (SwiftShader) para que Turnstile no pierda el contexto
-            "--enable-webgl",
-            "--ignore-gpu-blocklist",
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
-            "--enable-unsafe-swiftshader",
         ]
 
-        browser = p.chromium.launch(headless=False, args=launch_args)
+        # Preferir Google Chrome real del runner si existe
+        chrome_path = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        launch_kwargs = dict(headless=False, args=launch_args)
+        if chrome_path:
+            print(f"[INFO] Usando Google Chrome del sistema: {chrome_path}")
+            launch_kwargs["channel"] = "chrome"
+        else:
+            print("[INFO] google-chrome no encontrado; usando Chromium de Patchright")
 
-        context_kwargs = dict(
-            viewport={"width": 1366, "height": 768},
-            locale="es-PE",
-            timezone_id="America/Lima",
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
+        browser = p.chromium.launch(**launch_kwargs)
+
+        # Contexto por defecto (sin UA falso, sin locale forzado, sin timezone forzado)
+        # no_viewport=True evita mismatch entre window real y viewport emulado
+        context_kwargs = dict(no_viewport=True)
         if PROXY_URL:
             context_kwargs["proxy"] = {"server": PROXY_URL}
 
         context = browser.new_context(**context_kwargs)
-
-        # Init script extra anti-detección mínima
-        context.add_init_script("""
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.chrome = window.chrome || { runtime: {} };
-            Object.defineProperty(navigator, 'languages', { get: () => ['es-PE', 'es', 'en'] });
-        """)
-
         page = context.new_page()
 
         page.on("console", lambda msg: console_logs.append(f"{msg.type}: {msg.text}"))
@@ -193,66 +193,80 @@ def main():
 
         page.on("response", on_response)
 
-        # ---------- Carga inicial con polling y diagnóstico ----------
+        # ---------- Carga inicial ----------
+        print("[INFO] Navegando a CMTD...")
+        try:
+            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
+        except Exception as e:
+            print(f"[WARN] goto domcontentloaded falló: {e}")
+
         form_ready = False
-        last_click_ts = 0
-
-        for attempt in range(1, 4):
-            print(f"[INFO] Intento de carga {attempt}/3...")
-            try:
-                page.goto(URL, wait_until="commit", timeout=60000)
-            except Exception as e:
-                print(f"[WARN] goto falló en intento {attempt}: {e}")
-
-            deadline = time.time() + 80
-            last_report = 0
-
-            while time.time() < deadline:
-                if has_form(page):
-                    form_ready = True
-                    print("[INFO] Formulario detectado (input[type=date]).")
-                    break
-
-                if time.time() - last_report > 8:
-                    last_report = time.time()
-                    try:
-                        ready = page.evaluate("() => document.readyState")
-                        title = page.title()
-                        cf_frames = page.locator('iframe[src*="challenges.cloudflare.com"]').count()
-                        token = get_turnstile_token(page)
-                        print(
-                            f"[POLL] readyState={ready} | title={title!r} | "
-                            f"cf_iframes={cf_frames} | token_len={len(token)} | url={page.url}"
-                        )
-                    except Exception as e:
-                        print(f"[POLL] Error leyendo estado: {e}")
-
-                token = get_turnstile_token(page)
-                if token and len(token) > 10:
-                    print("[INFO] Token Turnstile presente (>10).")
-                elif time.time() - last_click_ts > 6:
-                    if try_click_turnstile(page):
-                        last_click_ts = time.time()
-                else:
-                    human_move(page)
-
-                page.wait_for_timeout(1200)
-
-            if form_ready:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if has_form(page):
+                form_ready = True
+                print("[INFO] Formulario detectado (input[type=date]).")
                 break
-
-            if attempt < 3:
-                print("[INFO] Esperando 8s y reintentando...")
-                page.wait_for_timeout(8000)
+            page.wait_for_timeout(1000)
 
         if not form_ready:
             save_json("nav_log.json", nav_log)
             save_json("console_logs.json", console_logs)
-            safe_debug(page, "No se cargó el formulario tras 3 intentos")
+            safe_debug(page, "No apareció el formulario")
             browser.close()
-            raise RuntimeError("No cargó el formulario tras 3 intentos")
+            raise RuntimeError("No apareció el formulario")
 
-        # ---------- Rellenar inputs con setter nativo (React) ----------
+        # Diagnóstico de huella actual
+        try:
+            fp = page.evaluate("""() => {
+                const c = document.createElement('canvas');
+                const gl = c.getContext('webgl') || c.getContext('experimental-webgl');
+                let renderer = null;
+                if (gl) {
+                    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+                    if (ext) renderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+                }
+                return {
+                    ua: navigator.userAgent,
+                    webdriver: navigator.webdriver,
+                    languages: navigator.languages,
+                    webglRenderer: renderer,
+                    hasWebgl: !!gl
+                };
+            }""")
+            print(f"[INFO] Fingerprint actual: {json.dumps(fp, ensure_ascii=False)}")
+        except Exception as e:
+            print(f"[WARN] No se pudo leer fingerprint: {e}")
+
+        # ---------- Esperar Turnstile ANTES de rellenar ----------
+        print("[INFO] Esperando token Turnstile (sin rellenar aún)...")
+        ts_deadline = time.time() + 90
+        last_click_ts = 0
+        token = ""
+
+        while time.time() < ts_deadline:
+            token = get_turnstile_token(page)
+            if token and len(token) > 10:
+                print(f"[INFO] Token Turnstile obtenido (len={len(token)}).")
+                break
+
+            # Si hay iframe visible, intentar clic humanizado con moderación
+            if time.time() - last_click_ts > 10:
+                if try_click_turnstile(page):
+                    last_click_ts = time.time()
+            else:
+                human_move(page)
+
+            page.wait_for_timeout(1200)
+
+        if not (token and len(token) > 10):
+            save_json("nav_log.json", nav_log)
+            save_json("console_logs.json", console_logs)
+            safe_debug(page, "Turnstile no generó token en 90s (antes de rellenar)")
+            browser.close()
+            raise RuntimeError("Turnstile no generó token")
+
+        # ---------- Ahora sí, rellenar inputs ----------
         fill_js = """
         (function(code, date){
           var setVal = function(el, v){
@@ -279,52 +293,41 @@ def main():
             browser.close()
             raise RuntimeError("No se encontraron inputs de código/fecha")
 
-        # ---------- Esperar token Turnstile + botón habilitado ----------
-        click_js = """
-        (function(){
-          var t = document.querySelector('input[name="cf-turnstile-response"]');
-          var ok = !!(t && t.value && t.value.length > 10);
-          var b = Array.prototype.slice.call(document.querySelectorAll('button'))
-                    .filter(function(x){ return /consultar/i.test(x.textContent); })[0];
-          if (ok && b && !b.disabled) { b.click(); return 'CLICKED'; }
-          return ok ? 'WAIT_BUTTON' : 'WAIT_TOKEN';
-        })();
-        """
-
-        print("[INFO] Esperando token Turnstile y botón habilitado...")
-        deadline = time.time() + 90
+        # ---------- Esperar botón habilitado y pulsar ----------
+        print("[INFO] Esperando botón Consultar habilitado...")
+        btn_deadline = time.time() + 30
         clicked = False
-        last_click_ts = 0
 
-        while time.time() < deadline:
-            try:
-                st = page.evaluate(click_js)
-            except Exception as e:
-                print(f"[WARN] Error evaluando Turnstile/click: {e}")
-                st = "WAIT_TOKEN"
-
-            if st == "CLICKED":
-                clicked = True
-                print("[INFO] Botón Consultar pulsado.")
-                break
-
-            token = get_turnstile_token(page)
-            if not token and time.time() - last_click_ts > 6:
-                if try_click_turnstile(page):
-                    last_click_ts = time.time()
-            elif st == "WAIT_BUTTON":
-                human_move(page)
-
-            page.wait_for_timeout(1200)
+        while time.time() < btn_deadline:
+            if is_button_enabled(page):
+                # Clic real con ratón humanizado sobre el botón
+                try:
+                    btn = page.get_by_role("button", name=re.compile("Consultar", re.I)).first
+                    if btn.count() == 0:
+                        btn = page.locator('button:has-text("Consultar")').first
+                    box = btn.bounding_box()
+                    if box:
+                        human_move(page)
+                        x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
+                        y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
+                        page.mouse.move(x, y, steps=random.randint(8, 20))
+                        page.wait_for_timeout(random.randint(150, 350))
+                        page.mouse.click(x, y)
+                        clicked = True
+                        print("[INFO] Botón Consultar pulsado (clic humanizado).")
+                        break
+                except Exception as e:
+                    print(f"[WARN] Error click botón: {e}")
+            page.wait_for_timeout(800)
 
         if not clicked:
             save_json("nav_log.json", nav_log)
             save_json("console_logs.json", console_logs)
-            safe_debug(page, "Turnstile no resolvió o botón no se habilitó en 90s")
+            safe_debug(page, "Botón Consultar no se habilitó")
             browser.close()
-            raise RuntimeError("No se pudo pasar Turnstile / habilitar Consultar")
+            raise RuntimeError("No se habilitó el botón Consultar")
 
-        # ---------- Esperar respuestas de los 5 endpoints ----------
+        # ---------- Esperar respuestas ----------
         start = time.time()
         needed = {"lugarproduccion", "mtd", "certificado", "trampa", "controllegal"}
         while time.time() - start < 60:
