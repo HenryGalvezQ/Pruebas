@@ -1,4 +1,4 @@
-name: Test CMTD scraper (WARP TUN + Camoufox)
+name: Test CMTD scraper (WARP TUN + Chromium SwiftShader)
 
 on:
   workflow_dispatch:
@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install system dependencies (Xvfb + libs Firefox/Camoufox)
+      - name: Install system dependencies (Xvfb + Chromium libs)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -56,7 +56,9 @@ jobs:
             libxkbcommon0 \
             libxrandr2 \
             libxrender1 \
+            libxss1 \
             libxt6 \
+            libxtst6 \
             fonts-liberation
 
       - name: Install Cloudflare WARP
@@ -72,7 +74,6 @@ jobs:
           sleep 5
           warp-cli --accept-tos registration new || true
 
-          # Intento 1: modo TUN (enruta todo el tráfico del sistema)
           warp-cli --accept-tos mode warp
           warp-cli --accept-tos connect
           sleep 10
@@ -85,13 +86,12 @@ jobs:
             echo "WARP_MODE=TUN" >> "$GITHUB_ENV"
             echo "PROXY_URL=" >> "$GITHUB_ENV"
           else
-            echo "--- TUN no activo, intentando modo proxy SOCKS5 ---"
             warp-cli --accept-tos mode proxy
             warp-cli --accept-tos connect
             sleep 8
             curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
             cat /tmp/trace.txt || true
-            grep -q "warp=on" /tmp/trace.txt || (echo "WARP no activo (ni TUN ni SOCKS5)"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
+            grep -q "warp=on" /tmp/trace.txt || (echo "WARP no activo"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
             echo "WARP_MODE=PROXY" >> "$GITHUB_ENV"
             echo "PROXY_URL=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
           fi
@@ -101,8 +101,8 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Download Camoufox browser
-        run: python -m camoufox fetch
+      - name: Install Chromium for Patchright
+        run: python -m patchright install chromium
 
       - name: Run scraper under Xvfb
         env:
