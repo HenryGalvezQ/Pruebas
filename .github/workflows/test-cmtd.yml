@@ -1,4 +1,4 @@
-name: Test CMTD scraper (WARP + Camoufox)
+name: Test CMTD scraper (WARP TUN + Camoufox)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ on:
 jobs:
   test-cmtd:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repo
@@ -66,22 +66,35 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cloudflare-warp
 
-      - name: Start WARP in SOCKS5 proxy mode
+      - name: Start WARP (TUN preferred, SOCKS5 fallback)
         run: |
           sudo systemctl start warp-svc || (sudo warp-svc > /tmp/warp-svc.log 2>&1 &)
           sleep 5
           warp-cli --accept-tos registration new || true
-          warp-cli --accept-tos mode proxy
+
+          # Intento 1: modo TUN (enruta todo el tráfico del sistema)
+          warp-cli --accept-tos mode warp
           warp-cli --accept-tos connect
           sleep 10
-          warp-cli --accept-tos status
 
-      - name: Verify WARP proxy works
-        run: |
-          curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
-          echo "--- WARP TRACE ---"
+          echo "--- Trace directo (TUN) ---"
+          curl -sS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
           cat /tmp/trace.txt || true
-          grep -q "warp=on" /tmp/trace.txt || (echo "WARP proxy NO activo"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
+
+          if grep -q "warp=on" /tmp/trace.txt; then
+            echo "WARP_MODE=TUN" >> "$GITHUB_ENV"
+            echo "PROXY_URL=" >> "$GITHUB_ENV"
+          else
+            echo "--- TUN no activo, intentando modo proxy SOCKS5 ---"
+            warp-cli --accept-tos mode proxy
+            warp-cli --accept-tos connect
+            sleep 8
+            curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
+            cat /tmp/trace.txt || true
+            grep -q "warp=on" /tmp/trace.txt || (echo "WARP no activo (ni TUN ni SOCKS5)"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
+            echo "WARP_MODE=PROXY" >> "$GITHUB_ENV"
+            echo "PROXY_URL=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
+          fi
 
       - name: Install Python dependencies
         run: |
@@ -91,11 +104,11 @@ jobs:
       - name: Download Camoufox browser
         run: python -m camoufox fetch
 
-      - name: Run scraper under Xvfb via WARP proxy
+      - name: Run scraper under Xvfb
         env:
           CLP: ${{ inputs.clp }}
-          PROXY_URL: "socks5://127.0.0.1:40000"
         run: |
+          echo "WARP_MODE=$WARP_MODE | PROXY_URL=$PROXY_URL"
           xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper.py
 
       - name: Upload evidence artifacts
@@ -111,3 +124,4 @@ jobs:
             debug_error.png
             debug_page.html
             debug_meta.json
+            nav_log.json
