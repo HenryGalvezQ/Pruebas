@@ -1,4 +1,4 @@
-name: Test CMTD scraper (WARP TUN + Chromium SwiftShader)
+name: Test CMTD scraper (WARP TUN + Chrome limpio)
 
 on:
   workflow_dispatch:
@@ -96,12 +96,17 @@ jobs:
             echo "PROXY_URL=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
           fi
 
+      - name: Show installed browsers versions
+        run: |
+          google-chrome --version || true
+          google-chrome-stable --version || true
+
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install Chromium for Patchright
+      - name: Install Chromium for Patchright (fallback)
         run: python -m patchright install chromium
 
       - name: Run scraper under Xvfb
