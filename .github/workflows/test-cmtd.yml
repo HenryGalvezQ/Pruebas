@@ -84,3 +84,6 @@ jobs:
             raw_captured.json
             debug.png
             console_logs.json
+            debug_error.png
+            debug_page.html
+            debug_meta.json
