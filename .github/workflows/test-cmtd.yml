@@ -1,4 +1,4 @@
-name: Test CMTD scraper (Datacenter IP)
+name: Test CMTD scraper (WARP + Camoufox)
 
 on:
   workflow_dispatch:
@@ -10,8 +10,8 @@ on:
 
 jobs:
   test-cmtd:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repo
@@ -59,18 +59,38 @@ jobs:
             libxt6 \
             fonts-liberation
 
+      - name: Install Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+
+      - name: Start WARP in SOCKS5 proxy mode
+        run: |
+          sudo systemctl start warp-svc || (sudo warp-svc >/tmp/warp-svc.log 2>&1 &)
+          sleep 4
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos connect
+          sleep 6
+          warp-cli --accept-tos status
+          echo "--- Verificando salida WARP ---"
+          curl -s --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace | tee /tmp/warp_trace.txt
+          grep -q "warp=on" /tmp/warp_trace.txt || (echo "WARP no conectó"; cat /tmp/warp-svc.log; exit 1)
+
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Download Camoufox browser
-        run: |
-          python -m camoufox fetch
+        run: python -m camoufox fetch
 
-      - name: Run scraper under Xvfb
+      - name: Run scraper under Xvfb via WARP proxy
         env:
           CLP: ${{ inputs.clp }}
+          PROXY_URL: "socks5://127.0.0.1:40000"
         run: |
           xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper.py
 
