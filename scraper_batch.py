@@ -19,12 +19,13 @@ EXCEL_PATH = os.getenv("EXCEL_PATH", "data/clp_arequipa.xlsx")
 OUT_DIR = Path("out")
 RAW_DIR = OUT_DIR / "raw"
 
-PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "6.5"))
-JITTER_MAX = float(os.getenv("JITTER_MAX", "1.5"))
+# SENASA bloquea ~5s el botón entre consultas
+MIN_CLICK_GAP = float(os.getenv("MIN_CLICK_GAP", "5.2"))
 
 captured_current = {}
 console_logs = []
 current_clp = None
+api_request_started = False
 
 
 def save_json(path, data):
@@ -119,36 +120,18 @@ def is_button_enabled(page):
         return False
 
 
-def human_move(page):
-    try:
-        vp = page.viewport_size or {"width": 1366, "height": 768}
-        for _ in range(random.randint(1, 3)):
-            page.mouse.move(
-                vp["width"] * (0.2 + 0.6 * random.random()),
-                vp["height"] * (0.2 + 0.6 * random.random()),
-                steps=random.randint(5, 15),
-            )
-            page.wait_for_timeout(random.randint(120, 350))
-    except Exception:
-        pass
-
-
 def try_click_turnstile(page):
     try:
         iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first
         if iframe.count() > 0 and iframe.is_visible():
             box = iframe.bounding_box()
             if box:
-                human_move(page)
-                x = box["x"] + box["width"] * random.uniform(0.15, 0.45)
+                x = box["x"] + box["width"] * random.uniform(0.2, 0.45)
                 y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
-                page.mouse.move(x, y, steps=random.randint(8, 20))
-                page.wait_for_timeout(random.randint(150, 400))
                 page.mouse.click(x, y)
                 return True
     except Exception:
         pass
-
     try:
         cf_box = page.locator('.cf-turnstile').first
         if cf_box.count() > 0 and cf_box.is_visible():
@@ -156,13 +139,10 @@ def try_click_turnstile(page):
             if box:
                 x = box["x"] + box["width"] * random.uniform(0.2, 0.4)
                 y = box["y"] + box["height"] * random.uniform(0.4, 0.6)
-                page.mouse.move(x, y, steps=15)
-                page.wait_for_timeout(250)
                 page.mouse.click(x, y)
                 return True
     except Exception:
         pass
-
     return False
 
 
@@ -191,22 +171,8 @@ def load_page(page):
     while time.time() < deadline:
         if has_form(page):
             return True
-        page.wait_for_timeout(1000)
+        page.wait_for_timeout(500)
     return False
-
-
-def wait_fresh_token(page, last_token, timeout=45):
-    deadline = time.time() + timeout
-    last_click = 0
-    while time.time() < deadline:
-        t = get_turnstile_token(page)
-        if t and len(t) > 10 and t != last_token:
-            return t
-        if time.time() - last_click > 8:
-            try_click_turnstile(page)
-            last_click = time.time()
-        page.wait_for_timeout(1000)
-    return ""
 
 
 def fill_form(page, clp, fecha_iso):
@@ -230,81 +196,90 @@ def fill_form(page, clp, fecha_iso):
     return page.evaluate(fill_js)
 
 
-def click_consultar(page):
-    deadline = time.time() + 30
-    while time.time() < deadline:
-        if is_button_enabled(page):
-            try:
-                btn = page.get_by_role("button", name=re.compile("Consultar", re.I)).first
-                if btn.count() == 0:
-                    btn = page.locator('button:has-text("Consultar")').first
-                box = btn.bounding_box()
-                if box:
-                    human_move(page)
-                    x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
-                    y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
-                    page.mouse.move(x, y, steps=random.randint(8, 20))
-                    page.wait_for_timeout(random.randint(150, 350))
-                    page.mouse.click(x, y)
-                else:
-                    btn.click(force=True)
-                return True
-            except Exception as e:
-                print(f"[WARN] Error click Consultar: {e}")
-        page.wait_for_timeout(500)
+def click_consultar_fast(page):
+    try:
+        btn = page.get_by_role("button", name=re.compile("Consultar", re.I)).first
+        if btn.count() == 0:
+            btn = page.locator('button:has-text("Consultar")').first
+        btn.click(timeout=5000)
+        return True
+    except Exception as e:
+        print(f"[WARN] click directo falló: {e}")
+    try:
+        btn = page.locator('button:has-text("Consultar")').first
+        btn.click(force=True, timeout=5000)
+        return True
+    except Exception as e:
+        print(f"[WARN] click force falló: {e}")
     return False
 
 
-def wait_responses(page, timeout=60):
+def wait_responses(page, timeout=35):
     needed = {"lugarproduccion", "mtd", "certificado", "trampa", "controllegal"}
     start = time.time()
+    reset_done = False
+
     while time.time() - start < timeout:
+        if api_request_started and not reset_done:
+            reset_turnstile(page)
+            reset_done = True
+
         if needed.issubset(captured_current.keys()):
+            page.wait_for_timeout(150)
             return True
-        page.wait_for_timeout(1000)
+
+        page.wait_for_timeout(250)
+
+    if not reset_done:
+        reset_turnstile(page)
     return False
 
 
-def process_one(page, clp, last_token):
-    global current_clp
+def process_one(page, clp, last_token, last_click_ts):
+    global current_clp, api_request_started
     current_clp = clp
     captured_current.clear()
+    api_request_started = False
 
     if not has_form(page):
         print(f"[{clp}] Formulario ausente; recargando página...")
         if not load_page(page):
             raise RuntimeError("No se pudo cargar el formulario")
 
-    # Esperar botón habilitado (throttle de 5s entre consultas)
-    t0 = time.time()
-    while time.time() - t0 < 20:
-        if is_button_enabled(page):
+    deadline = time.time() + 60
+    last_ts_click = 0.0
+    token = ""
+
+    while time.time() < deadline:
+        token = get_turnstile_token(page)
+        fresh = bool(token and len(token) > 10 and token != last_token)
+        enabled = is_button_enabled(page)
+        gap_ok = (time.time() - last_click_ts) >= MIN_CLICK_GAP
+
+        if fresh and enabled and gap_ok:
             break
-        page.wait_for_timeout(500)
 
-    token = wait_fresh_token(page, last_token, timeout=40)
-    if not token:
-        print(f"[{clp}] Sin token fresco; recargando página...")
-        if not load_page(page):
-            raise RuntimeError("No se pudo recargar la página")
-        token = wait_fresh_token(page, "", timeout=45)
-        if not token:
-            raise RuntimeError("Turnstile no generó token")
+        if not fresh and (time.time() - last_ts_click > 8):
+            try_click_turnstile(page)
+            last_ts_click = time.time()
 
-    print(f"[{clp}] Token Turnstile OK (len={len(token)})")
+        page.wait_for_timeout(250)
+    else:
+        raise RuntimeError("Timeout esperando token fresco / botón habilitado / gap 5s")
+
+    print(f"[{clp}] Token OK (len={len(token)}), gap={time.time()-last_click_ts:.1f}s")
 
     res = fill_form(page, clp, FECHA_ISO)
     print(f"[{clp}] Fill: {res}")
     if "NO_INPUTS" in str(res):
         raise RuntimeError("NO_INPUTS al rellenar")
 
-    if not click_consultar(page):
-        raise RuntimeError("No se habilitó/pulsó Consultar")
+    if not click_consultar_fast(page):
+        raise RuntimeError("No se pudo pulsar Consultar")
 
-    ok = wait_responses(page, timeout=60)
-    page.wait_for_timeout(1500)
+    click_ts = time.time()
+    ok = wait_responses(page, timeout=35)
 
-    # Resumen
     ficha = captured_current.get("lugarproduccion", {}).get("json", {}).get("resultado")
     mtd = captured_current.get("mtd", {}).get("json", {}).get("resultado", [])
     trampas = captured_current.get("trampa", {}).get("json", {}).get("resultado")
@@ -328,30 +303,24 @@ def process_one(page, clp, last_token):
         "raw_captured": captured_current,
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
-
-    # Reset Turnstile para la siguiente consulta
-    reset_turnstile(page)
-
-    return raw, token
+    return raw, token, click_ts
 
 
 def consolidate(meta):
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     files = sorted(RAW_DIR.glob("*.json"))
-    parcelas = []
-    mtd_rows = []
-    trampa_rows = []
-    legal_rows = []
-    errores = []
+    parcelas, mtd_rows, trampa_rows, legal_rows, errores = [], [], [], [], []
 
     for f in files:
         try:
             raw = json.loads(f.read_text(encoding="utf-8"))
         except Exception as e:
-            errores.append({"clp": f.stem, "error": f"JSON inválido: {e}"})
+            errores.append({"clp": f.stem, "error": f"JSON inválido: {e}", "timestamp": ""})
             continue
+
         clp = raw.get("clp", f.stem)
         ficha = raw.get("ficha") or {}
+
         parcelas.append({
             "clp": clp,
             "region_excel": meta.get(clp, {}).get("region_excel", ""),
@@ -425,27 +394,23 @@ def consolidate(meta):
         "ubigeo", "departamento", "provincia", "distrito", "zona", "sector",
         "subsector", "estadoCertificado", "certificados_count", "success", "timestamp"
     ])
-
     write_csv(OUT_DIR / "mtd_historico.csv", mtd_rows, [
         "clp", "anio", "semana", "ceratitis", "anasthepa", "mtdTotal", "limit_mtdc", "limit_mtda"
     ])
-
     write_csv(OUT_DIR / "trampas.csv", trampa_rows, [
         "clp", "trampa", "tipotrampa", "anio", "semana", "estado", "fecharegistro"
     ])
-
     write_csv(OUT_DIR / "controllegal.csv", legal_rows, [
         "clp", "tieneControlLegal", "tieneActa", "cantidadActas", "tipoActaActual",
         "tipoConclusionActual", "nroActaActual", "fechaActaActual", "mostrarAlerta", "mensaje"
     ])
-
     write_csv(OUT_DIR / "errors.csv", errores, ["clp", "error", "timestamp"])
 
     print(f"[INFO] Consolidado: {len(parcelas)} parcelas, {len(mtd_rows)} filas MTD, {len(trampa_rows)} trampas, {len(legal_rows)} legal, {len(errores)} errores")
 
 
 def main():
-    print(f"[INFO] Batch CMTD | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL}")
+    print(f"[INFO] Batch CMTD optimizado | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MIN_CLICK_GAP={MIN_CLICK_GAP}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -464,6 +429,11 @@ def main():
 
         page.on("console", lambda msg: console_logs.append(f"{msg.type}: {msg.text}"))
 
+        def on_request(request):
+            global api_request_started
+            if "/api/proxy/" in request.url:
+                api_request_started = True
+
         def on_response(response):
             url = response.url
             if "/api/proxy/" in url:
@@ -476,6 +446,7 @@ def main():
                 captured_current[ep] = {"url": url, "status": response.status, "json": body}
                 print(f"[NET] {ep}: {response.status} {url}")
 
+        page.on("request", on_request)
         page.on("response", on_response)
 
         if not load_page(page):
@@ -484,6 +455,7 @@ def main():
             raise RuntimeError("No se pudo cargar la página inicial")
 
         last_token = ""
+        last_click_ts = 0.0
         errores = []
         total = len(clps)
 
@@ -493,15 +465,17 @@ def main():
                 try:
                     prev = json.loads(raw_path.read_text(encoding="utf-8"))
                     if prev.get("success"):
-                        print(f"[{idx}/{total}] {clp} ya procesado (success=true), skip")
+                        print(f"[{idx}/{total}] {clp} ya procesado, skip")
                         continue
                 except Exception:
                     pass
 
             print(f"\n[{idx}/{total}] Procesando {clp}...")
             try:
-                raw, token = process_one(page, clp, last_token)
+                raw, token, click_ts = process_one(page, clp, last_token, last_click_ts)
                 last_token = token
+                last_click_ts = click_ts
+
                 if raw.get("success"):
                     ficha = raw.get("ficha") or {}
                     print(f"[{clp}] OK | {ficha.get('direccion')}")
@@ -512,22 +486,17 @@ def main():
                 print(f"[{clp}] ERROR: {e}")
                 traceback.print_exc()
                 errores.append({"clp": clp, "error": str(e), "timestamp": datetime.now(ZoneInfo("America/Lima")).isoformat()})
-                # Intentar recuperar la página para el siguiente
                 try:
+                    reset_turnstile(page)
                     if not has_form(page):
                         load_page(page)
                 except Exception:
                     pass
 
-            pause = PAUSE_BETWEEN + random.random() * JITTER_MAX
-            print(f"[{clp}] Pausa {pause:.1f}s antes del siguiente...")
-            page.wait_for_timeout(int(pause * 1000))
-
         save_json(OUT_DIR / "console_logs.json", console_logs)
         browser.close()
 
     consolidate(meta)
-
     if errores:
         print(f"[WARN] Hubo {len(errores)} errores/parciales. Revisa out/errors.csv")
 
