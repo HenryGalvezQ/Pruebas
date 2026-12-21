@@ -1,0 +1,117 @@
+name: Batch CMTD - Arequipa (WARP TUN + Chrome limpio)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  batch-cmtd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install system dependencies (Xvfb + Chromium libs)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            xvfb \
+            libasound2t64 \
+            libatk-bridge2.0-0t64 \
+            libatk1.0-0t64 \
+            libatspi2.0-0t64 \
+            libcairo2 \
+            libcups2t64 \
+            libdbus-1-3 \
+            libdbus-glib-1-2 \
+            libdrm2 \
+            libgbm1 \
+            libglib2.0-0t64 \
+            libgtk-3-0t64 \
+            libnspr4 \
+            libnss3 \
+            libpango-1.0-0 \
+            libpangocairo-1.0-0 \
+            libx11-6 \
+            libx11-xcb1 \
+            libxcb1 \
+            libxcb-shm0 \
+            libxcomposite1 \
+            libxcursor1 \
+            libxdamage1 \
+            libxext6 \
+            libxfixes3 \
+            libxi6 \
+            libxkbcommon0 \
+            libxrandr2 \
+            libxrender1 \
+            libxss1 \
+            libxt6 \
+            libxtst6 \
+            fonts-liberation
+
+      - name: Install Cloudflare WARP
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update
+          sudo apt-get install -y cloudflare-warp
+
+      - name: Start WARP (TUN preferred, SOCKS5 fallback)
+        run: |
+          sudo systemctl start warp-svc || (sudo warp-svc > /tmp/warp-svc.log 2>&1 &)
+          sleep 5
+          warp-cli --accept-tos registration new || true
+
+          warp-cli --accept-tos mode warp
+          warp-cli --accept-tos connect
+          sleep 10
+
+          echo "--- Trace directo (TUN) ---"
+          curl -sS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
+          cat /tmp/trace.txt || true
+
+          if grep -q "warp=on" /tmp/trace.txt; then
+            echo "WARP_MODE=TUN" >> "$GITHUB_ENV"
+            echo "PROXY_URL=" >> "$GITHUB_ENV"
+          else
+            warp-cli --accept-tos mode proxy
+            warp-cli --accept-tos connect
+            sleep 8
+            curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
+            cat /tmp/trace.txt || true
+            grep -q "warp=on" /tmp/trace.txt || (echo "WARP no activo"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
+            echo "WARP_MODE=PROXY" >> "$GITHUB_ENV"
+            echo "PROXY_URL=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Chromium for Patchright
+        run: python -m patchright install chromium
+
+      - name: Run batch scraper under Xvfb
+        env:
+          EXCEL_PATH: "data/clp_arequipa.xlsx"
+        run: |
+          echo "WARP_MODE=$WARP_MODE | PROXY_URL=$PROXY_URL | EXCEL_PATH=$EXCEL_PATH"
+          set -o pipefail
+          xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper_batch.py 2>&1 | tee scraper_batch.log
+
+      - name: Upload batch artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmtd-batch-output
+          path: |
+            out/**
+            scraper_batch.log
