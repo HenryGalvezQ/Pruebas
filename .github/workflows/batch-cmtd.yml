@@ -6,7 +6,7 @@ on:
 jobs:
   batch-cmtd:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 300
 
     steps:
       - name: Checkout repo
@@ -107,6 +107,17 @@ jobs:
           set -o pipefail
           xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper_batch.py 2>&1 | tee scraper_batch.log
 
+      - name: Merge varieties from SIIMF Excel
+        if: always()
+        env:
+          EXCEL_PATH: "data/clp_arequipa.xlsx"
+        run: |
+          if [ -f out/parcelas.csv ]; then
+            python merge_variedades.py 2>&1 | tee merge_variedades.log
+          else
+            echo "[WARN] out/parcelas.csv no existe; no se ejecuta merge_variedades.py"
+          fi
+
       - name: Upload batch artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -115,3 +126,4 @@ jobs:
           path: |
             out/**
             scraper_batch.log
+            merge_variedades.log
