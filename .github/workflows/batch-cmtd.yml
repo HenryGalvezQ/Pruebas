@@ -96,7 +96,7 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install Chromium for Patchright
+      - name: Install Chromium for Patchright (fallback)
         run: python -m patchright install chromium
 
       - name: Run batch scraper under Xvfb
@@ -112,10 +112,10 @@ jobs:
         env:
           EXCEL_PATH: "data/clp_arequipa.xlsx"
         run: |
-          if [ -f out/parcelas.csv ]; then
+          if [ -f out/parcelas.csv ] && [ "$(wc -l < out/parcelas.csv)" -gt 1 ]; then
             python merge_variedades.py 2>&1 | tee merge_variedades.log
           else
-            echo "[WARN] out/parcelas.csv no existe; no se ejecuta merge_variedades.py"
+            echo "[WARN] out/parcelas.csv vacío o inexistente; no se ejecuta merge_variedades.py"
           fi
 
       - name: Upload batch artifacts
