@@ -3,7 +3,6 @@ import re
 import json
 import time
 import random
-import shutil
 import traceback
 import csv
 from datetime import datetime
@@ -17,8 +16,8 @@ URL = "https://cmtd.senasa.gob.pe/consulta-lp/mtd"
 FECHA_ISO = os.getenv("FECHA_CONSULTA") or datetime.now(ZoneInfo("America/Lima")).strftime("%Y-%m-%d")
 PROXY_URL = os.getenv("PROXY_URL") or None
 EXCEL_PATH = os.getenv("EXCEL_PATH", "data/clp_arequipa.xlsx")
-MAX_CLPS = int(os.getenv("MAX_CLPS", "0"))  # 0 = todos; >0 = solo los primeros N (canary)
-POST_CLP_JITTER_MAX = float(os.getenv("POST_CLP_JITTER_MAX", "0.5"))  # micro-jitter, no pausa
+MAX_CLPS = int(os.getenv("MAX_CLPS", "0"))  # 0 = todos; >0 = canary
+POST_CLP_JITTER_MAX = float(os.getenv("POST_CLP_JITTER_MAX", "0.5"))
 MAX_CONSECUTIVE_FAILURES = int(os.getenv("MAX_CONSECUTIVE_FAILURES", "15"))
 
 OUT_DIR = Path("out")
@@ -195,7 +194,6 @@ def reset_turnstile(page):
 
 
 def load_page(page):
-    # Reintentos por si hay DNS/red transitoria (ERR_NAME_NOT_RESOLVED)
     for attempt in range(1, 4):
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=90000)
@@ -316,8 +314,6 @@ def process_one(page, clp, last_token):
 
     ok = wait_responses(page, timeout=60)
 
-    # Corte quirúrgico #1: NO hay wait_for_timeout(1500) extra.
-
     ficha = captured_current.get("lugarproduccion", {}).get("json", {}).get("resultado")
     mtd = captured_current.get("mtd", {}).get("json", {}).get("resultado", [])
     trampas = captured_current.get("trampa", {}).get("json", {}).get("resultado")
@@ -342,7 +338,7 @@ def process_one(page, clp, last_token):
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
 
-    # Reset al FINAL, secuencial (como v1 que funcionó)
+    # Reset al FINAL, secuencial (como en la corrida de 197/235)
     reset_turnstile(page)
 
     return raw, token
@@ -447,7 +443,7 @@ def consolidate(meta, errores_memoria=None):
 
 
 def main():
-    print(f"[INFO] Batch CMTD (v1 + corte quirúrgico) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS}")
+    print(f"[INFO] Batch CMTD (Patchright Chromium + corte quirúrgico) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -461,15 +457,10 @@ def main():
     with sync_playwright() as p:
         launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
 
-        # Lógica v1: Google Chrome si existe, si no Patchright Chromium
-        chrome_path = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
-        launch_kwargs = dict(headless=False, args=launch_args)
-        if chrome_path:
-            print(f"[INFO] Usando Google Chrome del sistema: {chrome_path}")
-            launch_kwargs["channel"] = "chrome"
-        else:
-            print("[INFO] google-chrome no encontrado; usando Chromium de Patchright")
-        browser = p.chromium.launch(**launch_kwargs)
+        # IMPORTANTE: NO usar channel="chrome".
+        # Patchright solo parchea su propio Chromium empaquetado.
+        print("[INFO] Usando Chromium parcheado de Patchright (sin channel=chrome)")
+        browser = p.chromium.launch(headless=False, args=launch_args)
 
         context_kwargs = dict(no_viewport=True)
         if PROXY_URL:
@@ -545,7 +536,6 @@ def main():
                 aborted = True
                 break
 
-            # Corte quirúrgico #2: sin pausa fija. Solo micro-jitter opcional 0–0.5s.
             if POST_CLP_JITTER_MAX > 0:
                 page.wait_for_timeout(int(random.random() * POST_CLP_JITTER_MAX * 1000))
 
