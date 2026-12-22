@@ -259,14 +259,14 @@ def click_consultar(page):
     return False
 
 
-def wait_fresh_token(page, last_token, timeout=45):
+def wait_fresh_token(page, last_token, timeout=90):
     deadline = time.time() + timeout
     last_click = 0.0
     while time.time() < deadline:
         t = get_turnstile_token(page)
         if t and len(t) > 10 and t != last_token:
             return t
-        if time.time() - last_click > 8:
+        if time.time() - last_click > 10:
             try_click_turnstile(page)
             last_click = time.time()
         page.wait_for_timeout(1000)
@@ -283,7 +283,7 @@ def wait_responses(page, timeout=60):
     return False
 
 
-def process_one(page, clp, last_token):
+def process_one(page, clp, last_token, token_timeout=90):
     global current_clp
     current_clp = clp
     captured_current.clear()
@@ -293,12 +293,12 @@ def process_one(page, clp, last_token):
         if not load_page(page):
             raise RuntimeError("No se pudo cargar el formulario")
 
-    token = wait_fresh_token(page, last_token, timeout=45)
+    token = wait_fresh_token(page, last_token, timeout=token_timeout)
     if not token:
         print(f"[{clp}] Sin token fresco; recargando página...")
         if not load_page(page):
             raise RuntimeError("No se pudo recargar la página")
-        token = wait_fresh_token(page, "", timeout=45)
+        token = wait_fresh_token(page, "", timeout=token_timeout)
         if not token:
             raise RuntimeError("Turnstile no generó token")
 
@@ -338,7 +338,7 @@ def process_one(page, clp, last_token):
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
 
-    # Reset al FINAL, secuencial (como en la corrida de 197/235)
+    # Reset al FINAL, después de guardar
     reset_turnstile(page)
 
     return raw, token
@@ -443,7 +443,7 @@ def consolidate(meta, errores_memoria=None):
 
 
 def main():
-    print(f"[INFO] Batch CMTD (Patchright Chromium + corte quirúrgico) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS}")
+    print(f"[INFO] Batch CMTD (Patchright persistent context) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -455,18 +455,30 @@ def main():
     (OUT_DIR / "clp_list.txt").write_text("\n".join(clps), encoding="utf-8")
 
     with sync_playwright() as p:
-        launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
+        launch_args = [
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-blink-features=AutomationControlled",
+        ]
 
-        # IMPORTANTE: NO usar channel="chrome".
-        # Patchright solo parchea su propio Chromium empaquetado.
-        print("[INFO] Usando Chromium parcheado de Patchright (sin channel=chrome)")
-        browser = p.chromium.launch(headless=False, args=launch_args)
+        profile_dir = Path(".browser_profile")
+        profile_dir.mkdir(parents=True, exist_ok=True)
 
-        context_kwargs = dict(no_viewport=True)
+        context_kwargs = dict(
+            user_data_dir=str(profile_dir),
+            headless=False,
+            args=launch_args,
+            no_viewport=True,
+            locale="es-PE",
+            timezone_id="America/Lima",
+        )
         if PROXY_URL:
             context_kwargs["proxy"] = {"server": PROXY_URL}
-        context = browser.new_context(**context_kwargs)
-        page = context.new_page()
+
+        print("[INFO] Usando Chromium parcheado de Patchright con persistent context")
+        context = p.chromium.launch_persistent_context(**context_kwargs)
+
+        page = context.pages[0] if context.pages else context.new_page()
 
         page.on("console", lambda msg: console_logs.append(f"{msg.type}: {msg.text}"))
 
@@ -486,7 +498,7 @@ def main():
 
         if not load_page(page):
             save_json(OUT_DIR / "fatal.json", {"error": "No se pudo cargar la página inicial"})
-            browser.close()
+            context.close()
             raise RuntimeError("No se pudo cargar la página inicial")
 
         last_token = ""
@@ -508,7 +520,7 @@ def main():
 
             print(f"\n[{idx}/{total}] Procesando {clp}...")
             try:
-                raw, token = process_one(page, clp, last_token)
+                raw, token = process_one(page, clp, last_token, token_timeout=90)
                 last_token = token
 
                 if raw.get("success"):
@@ -540,7 +552,7 @@ def main():
                 page.wait_for_timeout(int(random.random() * POST_CLP_JITTER_MAX * 1000))
 
         save_json(OUT_DIR / "console_logs.json", console_logs)
-        browser.close()
+        context.close()
 
     consolidate(meta, errores_memoria)
     if errores_memoria:
