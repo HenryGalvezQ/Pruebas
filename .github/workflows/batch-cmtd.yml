@@ -1,7 +1,12 @@
-name: Batch CMTD - Arequipa (WARP DoH + Chrome limpio)
+name: Batch CMTD - Arequipa (WARP TUN + Patchright/Chrome v1 + corte quirúrgico)
 
 on:
   workflow_dispatch:
+    inputs:
+      max_clps:
+        description: "Canary: procesar solo los primeros N CLP (0 = todos)"
+        required: false
+        default: "0"
 
 jobs:
   batch-cmtd:
@@ -63,34 +68,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cloudflare-warp
 
-      - name: Start WARP (warp+doh, fallback a proxy SOCKS5)
+      - name: Start WARP (TUN, como v1 que funcionó; fallback SOCKS5)
         run: |
           sudo systemctl start warp-svc || (sudo warp-svc > /tmp/warp-svc.log 2>&1 &)
           sleep 5
           warp-cli --accept-tos registration new || true
 
-          # Preferir warp+doh (túnel completo con DNS over HTTPS)
-          warp-cli --accept-tos mode warp+doh
+          warp-cli --accept-tos mode warp
           warp-cli --accept-tos connect
-          sleep 12
+          sleep 10
 
-          echo "--- Trace (warp+doh) ---"
+          echo "--- Trace directo (TUN) ---"
           curl -sS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
           cat /tmp/trace.txt || true
 
-          if ! grep -q "warp=on" /tmp/trace.txt; then
-            echo "--- warp+doh no activo, intentando proxy SOCKS5 ---"
+          if grep -q "warp=on" /tmp/trace.txt; then
+            echo "WARP_MODE=TUN" >> "$GITHUB_ENV"
+            echo "PROXY_URL=" >> "$GITHUB_ENV"
+          else
             warp-cli --accept-tos mode proxy
             warp-cli --accept-tos connect
-            sleep 10
+            sleep 8
             curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
             cat /tmp/trace.txt || true
             grep -q "warp=on" /tmp/trace.txt || (echo "WARP no activo"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
             echo "WARP_MODE=PROXY" >> "$GITHUB_ENV"
             echo "PROXY_URL=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
-          else
-            echo "WARP_MODE=DOH" >> "$GITHUB_ENV"
-            echo "PROXY_URL=" >> "$GITHUB_ENV"
           fi
 
       - name: Verify DNS resolution
@@ -119,8 +122,9 @@ jobs:
       - name: Run batch scraper under Xvfb
         env:
           EXCEL_PATH: "data/clp_arequipa.xlsx"
+          MAX_CLPS: ${{ inputs.max_clps }}
         run: |
-          echo "WARP_MODE=$WARP_MODE | PROXY_URL=$PROXY_URL | EXCEL_PATH=$EXCEL_PATH"
+          echo "WARP_MODE=$WARP_MODE | PROXY_URL=$PROXY_URL | EXCEL_PATH=$EXCEL_PATH | MAX_CLPS=$MAX_CLPS"
           set -o pipefail
           xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper_batch.py 2>&1 | tee scraper_batch.log
 
