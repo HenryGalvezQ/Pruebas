@@ -171,14 +171,19 @@ def reset_turnstile(page):
 def load_page(page):
     try:
         page.goto(URL, wait_until="domcontentloaded", timeout=90000)
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            if has_form(page):
+                return True
+            page.wait_for_timeout(500)
+        return False
     except Exception as e:
-        print(f"[WARN] goto falló: {e}")
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        if has_form(page):
-            return True
-        page.wait_for_timeout(500)
-    return False
+        msg = str(e)
+        if "ERR_NAME_NOT_RESOLVED" in msg:
+            print("[FATAL-DNS] No se pudo resolver cmtd.senasa.gob.pe; abortando.")
+            raise RuntimeError("DNS resolution failed") from e
+        print(f"[WARN] goto falló: {msg}")
+        return False
 
 
 def fill_form(page, clp, fecha_iso):
@@ -261,7 +266,6 @@ def process_one(page, clp, last_token, last_click_ts):
         if fresh and enabled and gap_ok:
             break
 
-        # Clic en Turnstile si tarda > 5s y no hay token fresco
         if not fresh and (time.time() - last_ts_click > 5):
             try_click_turnstile(page)
             last_ts_click = time.time()
@@ -320,7 +324,6 @@ def process_one(page, clp, last_token, last_click_ts):
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
 
-    # Reset AL FINAL, después de guardar
     reset_turnstile(page)
     return raw, token, click_ts
 
