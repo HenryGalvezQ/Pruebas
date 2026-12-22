@@ -1,4 +1,4 @@
-name: Batch CMTD - Arequipa (WARP TUN + Chrome limpio)
+name: Batch CMTD - Arequipa (WARP DoH + Chrome limpio)
 
 on:
   workflow_dispatch:
@@ -63,33 +63,50 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cloudflare-warp
 
-      - name: Start WARP (TUN preferred, SOCKS5 fallback)
+      - name: Start WARP (warp+doh, fallback a proxy SOCKS5)
         run: |
           sudo systemctl start warp-svc || (sudo warp-svc > /tmp/warp-svc.log 2>&1 &)
           sleep 5
           warp-cli --accept-tos registration new || true
 
-          warp-cli --accept-tos mode warp
+          # Preferir warp+doh (túnel completo con DNS over HTTPS)
+          warp-cli --accept-tos mode warp+doh
           warp-cli --accept-tos connect
-          sleep 10
+          sleep 12
 
-          echo "--- Trace directo (TUN) ---"
+          echo "--- Trace (warp+doh) ---"
           curl -sS --max-time 15 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
           cat /tmp/trace.txt || true
 
-          if grep -q "warp=on" /tmp/trace.txt; then
-            echo "WARP_MODE=TUN" >> "$GITHUB_ENV"
-            echo "PROXY_URL=" >> "$GITHUB_ENV"
-          else
+          if ! grep -q "warp=on" /tmp/trace.txt; then
+            echo "--- warp+doh no activo, intentando proxy SOCKS5 ---"
             warp-cli --accept-tos mode proxy
             warp-cli --accept-tos connect
-            sleep 8
+            sleep 10
             curl -sS --max-time 15 --socks5-hostname 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace -o /tmp/trace.txt || true
             cat /tmp/trace.txt || true
             grep -q "warp=on" /tmp/trace.txt || (echo "WARP no activo"; tail -n 100 /tmp/warp-svc.log || true; exit 1)
             echo "WARP_MODE=PROXY" >> "$GITHUB_ENV"
             echo "PROXY_URL=socks5://127.0.0.1:40000" >> "$GITHUB_ENV"
+          else
+            echo "WARP_MODE=DOH" >> "$GITHUB_ENV"
+            echo "PROXY_URL=" >> "$GITHUB_ENV"
           fi
+
+      - name: Verify DNS resolution
+        run: |
+          echo "--- Resolviendo cmtd.senasa.gob.pe ---"
+          for i in 1 2 3; do
+            if nslookup cmtd.senasa.gob.pe > /tmp/dns.txt 2>&1; then
+              cat /tmp/dns.txt
+              exit 0
+            fi
+            echo "Intento $i falló; reintentando en 5s..."
+            sleep 5
+          done
+          echo "DNS FALLÓ; forzando resolver 1.1.1.1"
+          echo "nameserver 1.1.1.1" | sudo tee /etc/resolv.conf
+          nslookup cmtd.senasa.gob.pe || (echo "DNS sigue fallando"; cat /tmp/dns.txt; exit 1)
 
       - name: Install Python dependencies
         run: |
