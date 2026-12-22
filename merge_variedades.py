@@ -18,11 +18,9 @@ HOY = datetime.now(ZoneInfo("America/Lima")).date()
 def norm(s):
     if s is None:
         return ""
-    s = str(s).strip().lower()
-    s = s.replace("\n", " ").replace("\r", " ")
+    s = str(s).strip().lower().replace("\n", " ").replace("\r", " ")
     s = re.sub(r"\s+", " ", s)
-    repl = {"á": "a", "é": "e", "í": "i", "ó": "o", "ú": "u", "ñ": "n"}
-    for k, v in repl.items():
+    for k, v in {"á": "a", "é": "e", "í": "i", "ó": "o", "ú": "u", "ñ": "n"}.items():
         s = s.replace(k, v)
     return s
 
@@ -54,22 +52,19 @@ def load_parcelas():
 def load_variedades_from_excel(clps_interes):
     if not EXCEL_PATH.exists():
         raise FileNotFoundError(f"No existe el Excel: {EXCEL_PATH}")
-
     wb = openpyxl.load_workbook(EXCEL_PATH, data_only=True, read_only=True)
     ws = wb.active
     rows = list(ws.iter_rows(values_only=True))
     wb.close()
 
-    header_row = None
-    cols = {}
-
+    header_row, cols = None, {}
     for i, row in enumerate(rows[:30]):
         found = {}
         for j, cell in enumerate(row):
             c = norm(cell)
             if not c:
                 continue
-            if ("codigo" in c and ("lugar" in c or "produccion" in c or "register" in c)):
+            if "codigo" in c and ("lugar" in c or "produccion" in c or "register" in c):
                 found["clp"] = j
             if "region" in c:
                 found["region"] = j
@@ -84,8 +79,7 @@ def load_variedades_from_excel(clps_interes):
             if "fecha final" in c or "certification final" in c:
                 found["fecha_fin"] = j
         if "clp" in found and "variedad" in found:
-            header_row = i
-            cols = found
+            header_row, cols = i, found
             break
 
     if header_row is None:
@@ -104,7 +98,6 @@ def load_variedades_from_excel(clps_interes):
         clp = m.group(0).upper()
         if clp not in clps_interes:
             continue
-
         region = row[cols["region"]] if "region" in cols and cols["region"] < len(row) else ""
         productor = row[cols["productor"]] if "productor" in cols and cols["productor"] < len(row) else ""
         lugar = row[cols["lugar"]] if "lugar" in cols and cols["lugar"] < len(row) else ""
@@ -115,21 +108,13 @@ def load_variedades_from_excel(clps_interes):
         variedad = str(variedad).strip() if variedad is not None else ""
         if not variedad:
             continue
-
         fc = parse_date(fecha_cert)
         ff = parse_date(fecha_fin)
-
         if ff:
             dias = (ff - HOY).days
-            if dias < 0:
-                estado = "Vencido"
-            elif dias <= 30:
-                estado = "Por vencer (≤30 días)"
-            else:
-                estado = "Vigente"
+            estado = "Vencido" if dias < 0 else ("Por vencer (≤30 días)" if dias <= 30 else "Vigente")
         else:
-            dias = ""
-            estado = "Sin fecha"
+            dias, estado = "", "Sin fecha"
 
         out.append({
             "clp": clp,
@@ -142,7 +127,6 @@ def load_variedades_from_excel(clps_interes):
             "dias_restantes": dias,
             "estado_variedad": estado,
         })
-
     return out
 
 
@@ -154,28 +138,25 @@ def dedupe_variedades(rows):
         if not prev:
             by_key[key] = r
         else:
-            ff_new = r["fecha_fin_certificacion"]
-            ff_prev = prev["fecha_fin_certificacion"]
-            if ff_new and (not ff_prev or ff_new > ff_prev):
+            if r["fecha_fin_certificacion"] and (not prev["fecha_fin_certificacion"] or r["fecha_fin_certificacion"] > prev["fecha_fin_certificacion"]):
                 by_key[key] = r
     return list(by_key.values())
 
 
 def main():
     parcelas_rows, parcelas_by_clp = load_parcelas()
+    if not parcelas_rows:
+        print("[WARN] out/parcelas.csv no tiene filas; no se generan variedades.")
+        return
     clps = set(parcelas_by_clp.keys())
 
-    var_rows = load_variedades_from_excel(clps)
-    var_rows = dedupe_variedades(var_rows)
+    var_rows = dedupe_variedades(load_variedades_from_excel(clps))
 
     VARIEDADES_OUT.parent.mkdir(parents=True, exist_ok=True)
     with open(VARIEDADES_OUT, "w", newline="", encoding="utf-8") as f:
-        fieldnames = [
-            "clp", "region_excel", "productor_excel", "lugar_excel",
-            "variedad", "fecha_certificacion", "fecha_fin_certificacion",
-            "dias_restantes", "estado_variedad"
-        ]
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+        fields = ["clp", "region_excel", "productor_excel", "lugar_excel", "variedad",
+                  "fecha_certificacion", "fecha_fin_certificacion", "dias_restantes", "estado_variedad"]
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(var_rows)
 
@@ -187,20 +168,13 @@ def main():
     for p in parcelas_rows:
         clp = p["clp"].strip().upper()
         vars_clp = por_clp.get(clp, [])
-
         variedades_unicas = sorted({v["variedad"].strip() for v in vars_clp if v["variedad"].strip()})
         fechas_fin = [v["fecha_fin_certificacion"] for v in vars_clp if v["fecha_fin_certificacion"]]
         dias_list = [v["dias_restantes"] for v in vars_clp if isinstance(v["dias_restantes"], int)]
-
-        fecha_fin_min = min(fechas_fin) if fechas_fin else ""
-        fecha_fin_max = max(fechas_fin) if fechas_fin else ""
-        dias_min = min(dias_list) if dias_list else ""
-
         estados = [v["estado_variedad"] for v in vars_clp]
         tiene_vencidas = any(e == "Vencido" for e in estados)
         tiene_por_vencer = any(e == "Por vencer (≤30 días)" for e in estados)
         tiene_vigentes = any(e == "Vigente" for e in estados)
-
         if not vars_clp:
             estado_global = "Sin variedades en Excel"
         elif tiene_vencidas and (tiene_vigentes or tiene_por_vencer):
@@ -216,9 +190,9 @@ def main():
         row.update({
             "num_variedades": len(variedades_unicas),
             "variedades_resumen": "; ".join(variedades_unicas),
-            "fecha_fin_min": fecha_fin_min,
-            "fecha_fin_max": fecha_fin_max,
-            "dias_restantes_min": dias_min,
+            "fecha_fin_min": min(fechas_fin) if fechas_fin else "",
+            "fecha_fin_max": max(fechas_fin) if fechas_fin else "",
+            "dias_restantes_min": min(dias_list) if dias_list else "",
             "tiene_vencidas": tiene_vencidas,
             "tiene_por_vencer": tiene_por_vencer,
             "tiene_vigentes": tiene_vigentes,
@@ -226,16 +200,12 @@ def main():
         })
         enriquecidas.append(row)
 
-    base_fields = list(parcelas_rows[0].keys()) if parcelas_rows else []
-    extra_fields = [
-        "num_variedades", "variedades_resumen", "fecha_fin_min", "fecha_fin_max",
-        "dias_restantes_min", "tiene_vencidas", "tiene_por_vencer",
-        "tiene_vigentes", "estado_vigencia_global"
-    ]
-    fieldnames = base_fields + extra_fields
-
+    base_fields = list(parcelas_rows[0].keys())
+    extra_fields = ["num_variedades", "variedades_resumen", "fecha_fin_min", "fecha_fin_max",
+                    "dias_restantes_min", "tiene_vencidas", "tiene_por_vencer",
+                    "tiene_vigentes", "estado_vigencia_global"]
     with open(ENRIQUECIDAS_OUT, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w = csv.DictWriter(f, fieldnames=base_fields + extra_fields)
         w.writeheader()
         for r in enriquecidas:
             w.writerow(r)
