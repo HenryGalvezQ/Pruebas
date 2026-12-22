@@ -3,6 +3,7 @@ import re
 import json
 import time
 import random
+import shutil
 import traceback
 import csv
 from datetime import datetime
@@ -16,12 +17,12 @@ URL = "https://cmtd.senasa.gob.pe/consulta-lp/mtd"
 FECHA_ISO = os.getenv("FECHA_CONSULTA") or datetime.now(ZoneInfo("America/Lima")).strftime("%Y-%m-%d")
 PROXY_URL = os.getenv("PROXY_URL") or None
 EXCEL_PATH = os.getenv("EXCEL_PATH", "data/clp_arequipa.xlsx")
+MAX_CLPS = int(os.getenv("MAX_CLPS", "0"))  # 0 = todos; >0 = solo los primeros N (canary)
+POST_CLP_JITTER_MAX = float(os.getenv("POST_CLP_JITTER_MAX", "0.5"))  # micro-jitter, no pausa
+MAX_CONSECUTIVE_FAILURES = int(os.getenv("MAX_CONSECUTIVE_FAILURES", "15"))
+
 OUT_DIR = Path("out")
 RAW_DIR = OUT_DIR / "raw"
-
-PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "6.5"))
-JITTER_MAX = float(os.getenv("JITTER_MAX", "1.5"))
-MAX_CONSECUTIVE_FAILURES = int(os.getenv("MAX_CONSECUTIVE_FAILURES", "15"))
 
 captured_current = {}
 console_logs = []
@@ -75,8 +76,7 @@ def load_clps_from_excel(path):
         val = row[code_col]
         if val is None:
             continue
-        s = str(val).strip()
-        m = re.search(r"\b\d{3}-[0-9A-Za-z]{5}-\d{2}\b", s)
+        m = re.search(r"\b\d{3}-[0-9A-Za-z]{5}-\d{2}\b", str(val).strip())
         if not m:
             continue
         code = m.group(0).upper()
@@ -195,6 +195,7 @@ def reset_turnstile(page):
 
 
 def load_page(page):
+    # Reintentos por si hay DNS/red transitoria (ERR_NAME_NOT_RESOLVED)
     for attempt in range(1, 4):
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=90000)
@@ -314,7 +315,8 @@ def process_one(page, clp, last_token):
         raise RuntimeError("No se habilitó/pulsó Consultar")
 
     ok = wait_responses(page, timeout=60)
-    page.wait_for_timeout(1500)
+
+    # Corte quirúrgico #1: NO hay wait_for_timeout(1500) extra.
 
     ficha = captured_current.get("lugarproduccion", {}).get("json", {}).get("resultado")
     mtd = captured_current.get("mtd", {}).get("json", {}).get("resultado", [])
@@ -340,7 +342,7 @@ def process_one(page, clp, last_token):
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
 
-    # Reset al FINAL, después de guardar (como en la corrida que llegó a 197/235)
+    # Reset al FINAL, secuencial (como v1 que funcionó)
     reset_turnstile(page)
 
     return raw, token
@@ -382,25 +384,17 @@ def consolidate(meta, errores_memoria=None):
 
         for w in raw.get("mtd_semanas") or []:
             mtd_rows.append({
-                "clp": clp,
-                "anio": w.get("anio", ""),
-                "semana": w.get("semana", ""),
-                "ceratitis": w.get("ceratitis", ""),
-                "anasthepa": w.get("anasthepa", ""),
-                "mtdTotal": w.get("mtdTotal", ""),
-                "limit_mtdc": w.get("limit_mtdc", ""),
+                "clp": clp, "anio": w.get("anio", ""), "semana": w.get("semana", ""),
+                "ceratitis": w.get("ceratitis", ""), "anasthepa": w.get("anasthepa", ""),
+                "mtdTotal": w.get("mtdTotal", ""), "limit_mtdc": w.get("limit_mtdc", ""),
                 "limit_mtda": w.get("limit_mtda", ""),
             })
 
         for t in raw.get("trampas") or []:
             trampa_rows.append({
-                "clp": clp,
-                "trampa": t.get("trampa", ""),
-                "tipotrampa": t.get("tipotrampa", ""),
-                "anio": t.get("anio", ""),
-                "semana": t.get("semana", ""),
-                "estado": t.get("estado", ""),
-                "fecharegistro": t.get("fecharegistro", ""),
+                "clp": clp, "trampa": t.get("trampa", ""), "tipotrampa": t.get("tipotrampa", ""),
+                "anio": t.get("anio", ""), "semana": t.get("semana", ""),
+                "estado": t.get("estado", ""), "fecharegistro": t.get("fecharegistro", ""),
             })
 
         l = raw.get("controllegal")
@@ -453,17 +447,30 @@ def consolidate(meta, errores_memoria=None):
 
 
 def main():
-    print(f"[INFO] Batch CMTD (v1 probado) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | PAUSE={PAUSE_BETWEEN}")
+    print(f"[INFO] Batch CMTD (v1 + corte quirúrgico) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
     clps, meta = load_clps_from_excel(EXCEL_PATH)
     print(f"[INFO] CLP únicos cargados desde Excel: {len(clps)}")
+    if MAX_CLPS > 0:
+        clps = clps[:MAX_CLPS]
+        print(f"[INFO] MAX_CLPS={MAX_CLPS} activo → se procesarán solo {len(clps)} CLP (canary)")
     (OUT_DIR / "clp_list.txt").write_text("\n".join(clps), encoding="utf-8")
 
     with sync_playwright() as p:
         launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
-        browser = p.chromium.launch(headless=False, args=launch_args)
+
+        # Lógica v1: Google Chrome si existe, si no Patchright Chromium
+        chrome_path = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        launch_kwargs = dict(headless=False, args=launch_args)
+        if chrome_path:
+            print(f"[INFO] Usando Google Chrome del sistema: {chrome_path}")
+            launch_kwargs["channel"] = "chrome"
+        else:
+            print("[INFO] google-chrome no encontrado; usando Chromium de Patchright")
+        browser = p.chromium.launch(**launch_kwargs)
+
         context_kwargs = dict(no_viewport=True)
         if PROXY_URL:
             context_kwargs["proxy"] = {"server": PROXY_URL}
@@ -538,9 +545,9 @@ def main():
                 aborted = True
                 break
 
-            pause = PAUSE_BETWEEN + random.random() * JITTER_MAX
-            print(f"[{clp}] Pausa {pause:.1f}s antes del siguiente...")
-            page.wait_for_timeout(int(pause * 1000))
+            # Corte quirúrgico #2: sin pausa fija. Solo micro-jitter opcional 0–0.5s.
+            if POST_CLP_JITTER_MAX > 0:
+                page.wait_for_timeout(int(random.random() * POST_CLP_JITTER_MAX * 1000))
 
         save_json(OUT_DIR / "console_logs.json", console_logs)
         browser.close()
