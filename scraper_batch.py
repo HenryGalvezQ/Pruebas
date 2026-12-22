@@ -3,7 +3,6 @@ import re
 import json
 import time
 import random
-import shutil
 import traceback
 import csv
 from datetime import datetime
@@ -20,10 +19,9 @@ EXCEL_PATH = os.getenv("EXCEL_PATH", "data/clp_arequipa.xlsx")
 OUT_DIR = Path("out")
 RAW_DIR = OUT_DIR / "raw"
 
-MIN_CLICK_GAP = float(os.getenv("MIN_CLICK_GAP", "5.2"))
+PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "6.5"))
+JITTER_MAX = float(os.getenv("JITTER_MAX", "1.5"))
 MAX_CONSECUTIVE_FAILURES = int(os.getenv("MAX_CONSECUTIVE_FAILURES", "15"))
-COOLDOWN_EVERY = int(os.getenv("COOLDOWN_EVERY", "5"))
-COOLDOWN_SECONDS = float(os.getenv("COOLDOWN_SECONDS", "180"))
 
 captured_current = {}
 console_logs = []
@@ -50,6 +48,7 @@ def load_clps_from_excel(path):
     header_row = None
     code_col = None
     region_col = None
+
     for i, row in enumerate(rows[:20]):
         for j, cell in enumerate(row):
             if not isinstance(cell, str):
@@ -69,13 +68,15 @@ def load_clps_from_excel(path):
     clps = []
     seen = set()
     meta = {}
+
     for row in rows[header_row + 1:]:
         if code_col >= len(row):
             continue
         val = row[code_col]
         if val is None:
             continue
-        m = re.search(r"\b\d{3}-[0-9A-Za-z]{5}-\d{2}\b", str(val).strip())
+        s = str(val).strip()
+        m = re.search(r"\b\d{3}-[0-9A-Za-z]{5}-\d{2}\b", s)
         if not m:
             continue
         code = m.group(0).upper()
@@ -119,12 +120,18 @@ def is_button_enabled(page):
         return False
 
 
-def has_cf_failure(page):
+def human_move(page):
     try:
-        txt = (page.locator("body").inner_text(timeout=1500) or "").lower()
-        return ("verificación falló" in txt) or ("recargue la página" in txt) or ("error de código" in txt)
+        vp = page.viewport_size or {"width": 1366, "height": 768}
+        for _ in range(random.randint(1, 3)):
+            page.mouse.move(
+                vp["width"] * (0.2 + 0.6 * random.random()),
+                vp["height"] * (0.2 + 0.6 * random.random()),
+                steps=random.randint(5, 15),
+            )
+            page.wait_for_timeout(random.randint(120, 350))
     except Exception:
-        return False
+        pass
 
 
 def try_click_turnstile(page):
@@ -133,12 +140,17 @@ def try_click_turnstile(page):
         if iframe.count() > 0 and iframe.is_visible():
             box = iframe.bounding_box()
             if box:
-                x = box["x"] + box["width"] * random.uniform(0.2, 0.45)
+                human_move(page)
+                x = box["x"] + box["width"] * random.uniform(0.15, 0.45)
                 y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
+                page.mouse.move(x, y, steps=random.randint(8, 20))
+                page.wait_for_timeout(random.randint(150, 400))
                 page.mouse.click(x, y)
+                print("[TS] Clic humanizado en iframe Turnstile")
                 return True
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[TS] Error con iframe: {e}")
+
     try:
         cf_box = page.locator('.cf-turnstile').first
         if cf_box.count() > 0 and cf_box.is_visible():
@@ -146,10 +158,24 @@ def try_click_turnstile(page):
             if box:
                 x = box["x"] + box["width"] * random.uniform(0.2, 0.4)
                 y = box["y"] + box["height"] * random.uniform(0.4, 0.6)
+                page.mouse.move(x, y, steps=15)
+                page.wait_for_timeout(250)
                 page.mouse.click(x, y)
+                print("[TS] Clic humanizado en .cf-turnstile")
                 return True
+    except Exception as e:
+        print(f"[TS] Error con .cf-turnstile: {e}")
+
+    try:
+        fl = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
+        cb = fl.locator('input[type="checkbox"]').first
+        if cb.count() > 0:
+            cb.click(timeout=3000, force=True)
+            print("[TS] Clic directo en checkbox del frame")
+            return True
     except Exception:
         pass
+
     return False
 
 
@@ -169,21 +195,23 @@ def reset_turnstile(page):
 
 
 def load_page(page):
-    try:
-        page.goto(URL, wait_until="domcontentloaded", timeout=90000)
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            if has_form(page):
-                return True
-            page.wait_for_timeout(500)
-        return False
-    except Exception as e:
-        msg = str(e)
-        if "ERR_NAME_NOT_RESOLVED" in msg:
-            print("[FATAL-DNS] No se pudo resolver cmtd.senasa.gob.pe; abortando.")
-            raise RuntimeError("DNS resolution failed") from e
-        print(f"[WARN] goto falló: {msg}")
-        return False
+    for attempt in range(1, 4):
+        try:
+            page.goto(URL, wait_until="domcontentloaded", timeout=90000)
+            break
+        except Exception as e:
+            msg = str(e)
+            print(f"[WARN] goto falló (intento {attempt}/3): {msg}")
+            if attempt == 3:
+                return False
+            time.sleep(10 if "ERR_NAME_NOT_RESOLVED" in msg else 5)
+
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if has_form(page):
+            return True
+        page.wait_for_timeout(500)
+    return False
 
 
 def fill_form(page, clp, fecha_iso):
@@ -207,36 +235,56 @@ def fill_form(page, clp, fecha_iso):
     return page.evaluate(fill_js)
 
 
-def click_consultar_fast(page):
-    try:
-        btn = page.get_by_role("button", name=re.compile("Consultar", re.I)).first
-        if btn.count() == 0:
-            btn = page.locator('button:has-text("Consultar")').first
-        btn.click(timeout=5000)
-        return True
-    except Exception as e:
-        print(f"[WARN] click directo falló: {e}")
-    try:
-        btn = page.locator('button:has-text("Consultar")').first
-        btn.click(force=True, timeout=5000)
-        return True
-    except Exception as e:
-        print(f"[WARN] click force falló: {e}")
+def click_consultar(page):
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        if is_button_enabled(page):
+            try:
+                btn = page.get_by_role("button", name=re.compile("Consultar", re.I)).first
+                if btn.count() == 0:
+                    btn = page.locator('button:has-text("Consultar")').first
+                box = btn.bounding_box()
+                if box:
+                    human_move(page)
+                    x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
+                    y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
+                    page.mouse.move(x, y, steps=random.randint(8, 20))
+                    page.wait_for_timeout(random.randint(150, 350))
+                    page.mouse.click(x, y)
+                else:
+                    btn.click(force=True)
+                return True
+            except Exception as e:
+                print(f"[WARN] Error click Consultar: {e}")
+        page.wait_for_timeout(500)
     return False
 
 
-def wait_responses(page, timeout=35):
+def wait_fresh_token(page, last_token, timeout=45):
+    deadline = time.time() + timeout
+    last_click = 0.0
+    while time.time() < deadline:
+        t = get_turnstile_token(page)
+        if t and len(t) > 10 and t != last_token:
+            return t
+        if time.time() - last_click > 8:
+            try_click_turnstile(page)
+            last_click = time.time()
+        page.wait_for_timeout(1000)
+    return ""
+
+
+def wait_responses(page, timeout=60):
     needed = {"lugarproduccion", "mtd", "certificado", "trampa", "controllegal"}
     start = time.time()
     while time.time() - start < timeout:
         if needed.issubset(captured_current.keys()):
-            page.wait_for_timeout(200)
             return True
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(1000)
     return False
 
 
-def process_one(page, clp, last_token, last_click_ts):
+def process_one(page, clp, last_token):
     global current_clp
     current_clp = clp
     captured_current.clear()
@@ -246,59 +294,27 @@ def process_one(page, clp, last_token, last_click_ts):
         if not load_page(page):
             raise RuntimeError("No se pudo cargar el formulario")
 
-    deadline = time.time() + 35
-    last_ts_click = 0.0
-    token = ""
-
-    while time.time() < deadline:
-        if has_cf_failure(page):
-            print(f"[{clp}] Turnstile en fallo; recargando página...")
-            if not load_page(page):
-                raise RuntimeError("No se pudo recargar tras fallo de Turnstile")
-            last_ts_click = 0.0
-            continue
-
-        token = get_turnstile_token(page)
-        fresh = bool(token and len(token) > 10 and token != last_token)
-        enabled = is_button_enabled(page)
-        gap_ok = (time.time() - last_click_ts) >= MIN_CLICK_GAP
-
-        if fresh and enabled and gap_ok:
-            break
-
-        if not fresh and (time.time() - last_ts_click > 5):
-            try_click_turnstile(page)
-            last_ts_click = time.time()
-
-        page.wait_for_timeout(200)
-    else:
-        print(f"[{clp}] Sin token fresco tras 35s; recargando página...")
+    token = wait_fresh_token(page, last_token, timeout=45)
+    if not token:
+        print(f"[{clp}] Sin token fresco; recargando página...")
         if not load_page(page):
-            raise RuntimeError("No se pudo recargar página tras timeout de token")
-        deadline2 = time.time() + 25
-        while time.time() < deadline2:
-            token = get_turnstile_token(page)
-            if token and len(token) > 10 and token != last_token and is_button_enabled(page):
-                break
-            if time.time() - last_ts_click > 5:
-                try_click_turnstile(page)
-                last_ts_click = time.time()
-            page.wait_for_timeout(200)
-        else:
-            raise RuntimeError("Timeout esperando token fresco / botón habilitado")
+            raise RuntimeError("No se pudo recargar la página")
+        token = wait_fresh_token(page, "", timeout=45)
+        if not token:
+            raise RuntimeError("Turnstile no generó token")
 
-    print(f"[{clp}] Token OK (len={len(token)}), gap={time.time()-last_click_ts:.1f}s")
+    print(f"[{clp}] Token Turnstile OK (len={len(token)})")
 
     res = fill_form(page, clp, FECHA_ISO)
     print(f"[{clp}] Fill: {res}")
     if "NO_INPUTS" in str(res):
         raise RuntimeError("NO_INPUTS al rellenar")
 
-    if not click_consultar_fast(page):
-        raise RuntimeError("No se pudo pulsar Consultar")
+    if not click_consultar(page):
+        raise RuntimeError("No se habilitó/pulsó Consultar")
 
-    click_ts = time.time()
-    ok = wait_responses(page, timeout=35)
+    ok = wait_responses(page, timeout=60)
+    page.wait_for_timeout(1500)
 
     ficha = captured_current.get("lugarproduccion", {}).get("json", {}).get("resultado")
     mtd = captured_current.get("mtd", {}).get("json", {}).get("resultado", [])
@@ -324,8 +340,10 @@ def process_one(page, clp, last_token, last_click_ts):
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
 
+    # Reset al FINAL, después de guardar (como en la corrida que llegó a 197/235)
     reset_turnstile(page)
-    return raw, token, click_ts
+
+    return raw, token
 
 
 def consolidate(meta, errores_memoria=None):
@@ -339,6 +357,7 @@ def consolidate(meta, errores_memoria=None):
         except Exception as e:
             errores.append({"clp": f.stem, "error": f"JSON inválido: {e}", "timestamp": ""})
             continue
+
         clp = raw.get("clp", f.stem)
         ficha = raw.get("ficha") or {}
 
@@ -360,19 +379,30 @@ def consolidate(meta, errores_memoria=None):
             "success": raw.get("success", False),
             "timestamp": raw.get("timestamp", ""),
         })
+
         for w in raw.get("mtd_semanas") or []:
             mtd_rows.append({
-                "clp": clp, "anio": w.get("anio", ""), "semana": w.get("semana", ""),
-                "ceratitis": w.get("ceratitis", ""), "anasthepa": w.get("anasthepa", ""),
-                "mtdTotal": w.get("mtdTotal", ""), "limit_mtdc": w.get("limit_mtdc", ""),
+                "clp": clp,
+                "anio": w.get("anio", ""),
+                "semana": w.get("semana", ""),
+                "ceratitis": w.get("ceratitis", ""),
+                "anasthepa": w.get("anasthepa", ""),
+                "mtdTotal": w.get("mtdTotal", ""),
+                "limit_mtdc": w.get("limit_mtdc", ""),
                 "limit_mtda": w.get("limit_mtda", ""),
             })
+
         for t in raw.get("trampas") or []:
             trampa_rows.append({
-                "clp": clp, "trampa": t.get("trampa", ""), "tipotrampa": t.get("tipotrampa", ""),
-                "anio": t.get("anio", ""), "semana": t.get("semana", ""),
-                "estado": t.get("estado", ""), "fecharegistro": t.get("fecharegistro", ""),
+                "clp": clp,
+                "trampa": t.get("trampa", ""),
+                "tipotrampa": t.get("tipotrampa", ""),
+                "anio": t.get("anio", ""),
+                "semana": t.get("semana", ""),
+                "estado": t.get("estado", ""),
+                "fecharegistro": t.get("fecharegistro", ""),
             })
+
         l = raw.get("controllegal")
         if isinstance(l, dict):
             legal_rows.append({
@@ -387,6 +417,7 @@ def consolidate(meta, errores_memoria=None):
                 "mostrarAlerta": l.get("mostrarAlerta", ""),
                 "mensaje": l.get("mensaje", ""),
             })
+
         if not raw.get("success", False):
             errores.append({"clp": clp, "error": "success=false", "timestamp": raw.get("timestamp", "")})
 
@@ -422,7 +453,7 @@ def consolidate(meta, errores_memoria=None):
 
 
 def main():
-    print(f"[INFO] Batch CMTD | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MIN_CLICK_GAP={MIN_CLICK_GAP}")
+    print(f"[INFO] Batch CMTD (v1 probado) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | PAUSE={PAUSE_BETWEEN}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -432,15 +463,7 @@ def main():
 
     with sync_playwright() as p:
         launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
-        chrome_path = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
-        launch_kwargs = dict(headless=False, args=launch_args)
-        if chrome_path:
-            print(f"[INFO] Usando Google Chrome del sistema: {chrome_path}")
-            launch_kwargs["channel"] = "chrome"
-        else:
-            print("[INFO] google-chrome no encontrado; usando Chromium de Patchright")
-        browser = p.chromium.launch(**launch_kwargs)
-
+        browser = p.chromium.launch(headless=False, args=launch_args)
         context_kwargs = dict(no_viewport=True)
         if PROXY_URL:
             context_kwargs["proxy"] = {"server": PROXY_URL}
@@ -469,7 +492,6 @@ def main():
             raise RuntimeError("No se pudo cargar la página inicial")
 
         last_token = ""
-        last_click_ts = 0.0
         errores_memoria = []
         consecutive_failures = 0
         total = len(clps)
@@ -488,9 +510,9 @@ def main():
 
             print(f"\n[{idx}/{total}] Procesando {clp}...")
             try:
-                raw, token, click_ts = process_one(page, clp, last_token, last_click_ts)
+                raw, token = process_one(page, clp, last_token)
                 last_token = token
-                last_click_ts = click_ts
+
                 if raw.get("success"):
                     ficha = raw.get("ficha") or {}
                     print(f"[{clp}] OK | {ficha.get('direccion')}")
@@ -501,11 +523,13 @@ def main():
                     consecutive_failures += 1
             except Exception as e:
                 print(f"[{clp}] ERROR: {e}")
+                traceback.print_exc()
                 errores_memoria.append({"clp": clp, "error": str(e), "timestamp": datetime.now(ZoneInfo("America/Lima")).isoformat()})
                 consecutive_failures += 1
                 try:
                     reset_turnstile(page)
-                    load_page(page)
+                    if not has_form(page):
+                        load_page(page)
                 except Exception:
                     pass
 
@@ -514,13 +538,9 @@ def main():
                 aborted = True
                 break
 
-            if consecutive_failures > 0 and consecutive_failures % COOLDOWN_EVERY == 0:
-                print(f"[WARN] {consecutive_failures} fallos consecutivos; cooldown {COOLDOWN_SECONDS:.0f}s")
-                page.wait_for_timeout(int(COOLDOWN_SECONDS * 1000))
-                try:
-                    load_page(page)
-                except Exception:
-                    pass
+            pause = PAUSE_BETWEEN + random.random() * JITTER_MAX
+            print(f"[{clp}] Pausa {pause:.1f}s antes del siguiente...")
+            page.wait_for_timeout(int(pause * 1000))
 
         save_json(OUT_DIR / "console_logs.json", console_logs)
         browser.close()
