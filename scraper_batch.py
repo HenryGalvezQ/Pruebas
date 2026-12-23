@@ -16,16 +16,23 @@ URL = "https://cmtd.senasa.gob.pe/consulta-lp/mtd"
 FECHA_ISO = os.getenv("FECHA_CONSULTA") or datetime.now(ZoneInfo("America/Lima")).strftime("%Y-%m-%d")
 PROXY_URL = os.getenv("PROXY_URL") or None
 EXCEL_PATH = os.getenv("EXCEL_PATH", "data/clp_arequipa.xlsx")
-MAX_CLPS = int(os.getenv("MAX_CLPS", "0"))  # 0 = todos; >0 = canary
-POST_CLP_JITTER_MAX = float(os.getenv("POST_CLP_JITTER_MAX", "0.5"))
-MAX_CONSECUTIVE_FAILURES = int(os.getenv("MAX_CONSECUTIVE_FAILURES", "15"))
+MAX_CLPS = int(os.getenv("MAX_CLPS", "0"))
+MAX_CONSECUTIVE_FAILURES = int(os.getenv("MAX_CONSECUTIVE_FAILURES", "3"))
+PAUSE_BETWEEN = float(os.getenv("PAUSE_BETWEEN", "6.5"))
+JITTER_MAX = float(os.getenv("JITTER_MAX", "1.5"))
+POST_RESPONSES_WAIT = float(os.getenv("POST_RESPONSES_WAIT", "1.5"))
+MAX_TS_CLICKS_PER_CLP = int(os.getenv("MAX_TS_CLICKS_PER_CLP", "2"))
+TS_CLICK_INTERVAL = float(os.getenv("TS_CLICK_INTERVAL", "10.0"))
 
 OUT_DIR = Path("out")
 RAW_DIR = OUT_DIR / "raw"
 
 captured_current = {}
 console_logs = []
-current_clp = None
+
+
+def log(msg):
+    print(msg, flush=True)
 
 
 def save_json(path, data):
@@ -119,62 +126,18 @@ def is_button_enabled(page):
         return False
 
 
-def human_move(page):
-    try:
-        vp = page.viewport_size or {"width": 1366, "height": 768}
-        for _ in range(random.randint(1, 3)):
-            page.mouse.move(
-                vp["width"] * (0.2 + 0.6 * random.random()),
-                vp["height"] * (0.2 + 0.6 * random.random()),
-                steps=random.randint(5, 15),
-            )
-            page.wait_for_timeout(random.randint(120, 350))
-    except Exception:
-        pass
-
-
 def try_click_turnstile(page):
     try:
         iframe = page.locator('iframe[src*="challenges.cloudflare.com"]').first
         if iframe.count() > 0 and iframe.is_visible():
             box = iframe.bounding_box()
             if box:
-                human_move(page)
-                x = box["x"] + box["width"] * random.uniform(0.15, 0.45)
+                x = box["x"] + box["width"] * random.uniform(0.2, 0.45)
                 y = box["y"] + box["height"] * random.uniform(0.35, 0.65)
-                page.mouse.move(x, y, steps=random.randint(8, 20))
-                page.wait_for_timeout(random.randint(150, 400))
                 page.mouse.click(x, y)
-                print("[TS] Clic humanizado en iframe Turnstile")
                 return True
-    except Exception as e:
-        print(f"[TS] Error con iframe: {e}")
-
-    try:
-        cf_box = page.locator('.cf-turnstile').first
-        if cf_box.count() > 0 and cf_box.is_visible():
-            box = cf_box.bounding_box()
-            if box:
-                x = box["x"] + box["width"] * random.uniform(0.2, 0.4)
-                y = box["y"] + box["height"] * random.uniform(0.4, 0.6)
-                page.mouse.move(x, y, steps=15)
-                page.wait_for_timeout(250)
-                page.mouse.click(x, y)
-                print("[TS] Clic humanizado en .cf-turnstile")
-                return True
-    except Exception as e:
-        print(f"[TS] Error con .cf-turnstile: {e}")
-
-    try:
-        fl = page.frame_locator('iframe[src*="challenges.cloudflare.com"]')
-        cb = fl.locator('input[type="checkbox"]').first
-        if cb.count() > 0:
-            cb.click(timeout=3000, force=True)
-            print("[TS] Clic directo en checkbox del frame")
-            return True
     except Exception:
         pass
-
     return False
 
 
@@ -194,18 +157,17 @@ def reset_turnstile(page):
 
 
 def load_page(page):
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
-            page.goto(URL, wait_until="domcontentloaded", timeout=90000)
+            page.goto(URL, wait_until="domcontentloaded", timeout=60000)
             break
         except Exception as e:
-            msg = str(e)
-            print(f"[WARN] goto falló (intento {attempt}/3): {msg}")
-            if attempt == 3:
+            log(f"[WARN] goto falló (intento {attempt}/2): {e}")
+            if attempt == 2:
                 return False
-            time.sleep(10 if "ERR_NAME_NOT_RESOLVED" in msg else 5)
+            time.sleep(8)
 
-    deadline = time.time() + 60
+    deadline = time.time() + 45
     while time.time() < deadline:
         if has_form(page):
             return True
@@ -235,40 +197,34 @@ def fill_form(page, clp, fecha_iso):
 
 
 def click_consultar(page):
-    deadline = time.time() + 30
+    deadline = time.time() + 25
     while time.time() < deadline:
         if is_button_enabled(page):
             try:
                 btn = page.get_by_role("button", name=re.compile("Consultar", re.I)).first
                 if btn.count() == 0:
                     btn = page.locator('button:has-text("Consultar")').first
-                box = btn.bounding_box()
-                if box:
-                    human_move(page)
-                    x = box["x"] + box["width"] * random.uniform(0.3, 0.7)
-                    y = box["y"] + box["height"] * random.uniform(0.3, 0.7)
-                    page.mouse.move(x, y, steps=random.randint(8, 20))
-                    page.wait_for_timeout(random.randint(150, 350))
-                    page.mouse.click(x, y)
-                else:
-                    btn.click(force=True)
+                btn.click(timeout=5000)
                 return True
             except Exception as e:
-                print(f"[WARN] Error click Consultar: {e}")
+                log(f"[WARN] click Consultar falló: {e}")
         page.wait_for_timeout(500)
     return False
 
 
-def wait_fresh_token(page, last_token, timeout=90):
+def wait_fresh_token(page, last_token, timeout=45):
     deadline = time.time() + timeout
-    last_click = 0.0
+    last_click = time.time()
+    clicks = 0
     while time.time() < deadline:
         t = get_turnstile_token(page)
         if t and len(t) > 10 and t != last_token:
             return t
-        if time.time() - last_click > 10:
-            try_click_turnstile(page)
-            last_click = time.time()
+        if clicks < MAX_TS_CLICKS_PER_CLP and (time.time() - last_click) > TS_CLICK_INTERVAL:
+            if try_click_turnstile(page):
+                clicks += 1
+                last_click = time.time()
+                log(f"[TS] Clic #{clicks} en iframe Turnstile")
         page.wait_for_timeout(1000)
     return ""
 
@@ -283,36 +239,34 @@ def wait_responses(page, timeout=60):
     return False
 
 
-def process_one(page, clp, last_token, token_timeout=90):
-    global current_clp
-    current_clp = clp
+def process_one(page, clp, last_token):
     captured_current.clear()
-
     if not has_form(page):
-        print(f"[{clp}] Formulario ausente; recargando página...")
+        log(f"[{clp}] Formulario ausente; recargando...")
         if not load_page(page):
-            raise RuntimeError("No se pudo cargar el formulario")
+            raise RuntimeError("No se pudo cargar formulario")
 
-    token = wait_fresh_token(page, last_token, timeout=token_timeout)
+    token = wait_fresh_token(page, last_token, timeout=45)
     if not token:
-        print(f"[{clp}] Sin token fresco; recargando página...")
+        log(f"[{clp}] Sin token tras 45s; recargando una vez...")
         if not load_page(page):
-            raise RuntimeError("No se pudo recargar la página")
-        token = wait_fresh_token(page, "", timeout=token_timeout)
+            raise RuntimeError("No se pudo recargar")
+        token = wait_fresh_token(page, "", timeout=30)
         if not token:
             raise RuntimeError("Turnstile no generó token")
 
-    print(f"[{clp}] Token Turnstile OK (len={len(token)})")
-
+    log(f"[{clp}] Token OK len={len(token)}")
     res = fill_form(page, clp, FECHA_ISO)
-    print(f"[{clp}] Fill: {res}")
+    log(f"[{clp}] Fill: {res}")
     if "NO_INPUTS" in str(res):
-        raise RuntimeError("NO_INPUTS al rellenar")
+        raise RuntimeError("NO_INPUTS")
 
     if not click_consultar(page):
-        raise RuntimeError("No se habilitó/pulsó Consultar")
+        raise RuntimeError("No se pudo pulsar Consultar")
 
     ok = wait_responses(page, timeout=60)
+    if POST_RESPONSES_WAIT > 0:
+        page.wait_for_timeout(int(POST_RESPONSES_WAIT * 1000))
 
     ficha = captured_current.get("lugarproduccion", {}).get("json", {}).get("resultado")
     mtd = captured_current.get("mtd", {}).get("json", {}).get("resultado", [])
@@ -328,7 +282,6 @@ def process_one(page, clp, last_token, token_timeout=90):
         "fecha_consulta": FECHA_ISO,
         "timestamp": datetime.now(ZoneInfo("America/Lima")).isoformat(),
         "success": bool(ok and isinstance(ficha, dict) and ficha.get("direccion")),
-        "endpoints": list(captured_current.keys()),
         "ficha": ficha,
         "mtd_semanas": mtd if isinstance(mtd, list) else [],
         "trampas": trampas if isinstance(trampas, list) else [],
@@ -338,9 +291,7 @@ def process_one(page, clp, last_token, token_timeout=90):
     }
     save_json(RAW_DIR / f"{clp}.json", raw)
 
-    # Reset al FINAL, después de guardar
     reset_turnstile(page)
-
     return raw, token
 
 
@@ -439,46 +390,29 @@ def consolidate(meta, errores_memoria=None):
     ])
     write_csv(OUT_DIR / "errors.csv", errores, ["clp", "error", "timestamp"])
 
-    print(f"[INFO] Consolidado: {len(parcelas)} parcelas, {len(mtd_rows)} filas MTD, {len(trampa_rows)} trampas, {len(legal_rows)} legal, {len(errores)} errores")
+    log(f"[INFO] Consolidado: {len(parcelas)} parcelas, {len(mtd_rows)} filas MTD, {len(trampa_rows)} trampas, {len(legal_rows)} legal, {len(errores)} errores")
 
 
 def main():
-    print(f"[INFO] Batch CMTD (Patchright persistent context) | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS}")
+    log(f"[INFO] Batch CMTD v1 congelado | Excel={EXCEL_PATH} | Fecha={FECHA_ISO} | Proxy={PROXY_URL} | MAX_CLPS={MAX_CLPS} | MAX_FAIL={MAX_CONSECUTIVE_FAILURES}")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     RAW_DIR.mkdir(parents=True, exist_ok=True)
 
     clps, meta = load_clps_from_excel(EXCEL_PATH)
-    print(f"[INFO] CLP únicos cargados desde Excel: {len(clps)}")
+    log(f"[INFO] CLP únicos: {len(clps)}")
     if MAX_CLPS > 0:
         clps = clps[:MAX_CLPS]
-        print(f"[INFO] MAX_CLPS={MAX_CLPS} activo → se procesarán solo {len(clps)} CLP (canary)")
+        log(f"[INFO] Canary: solo {len(clps)} CLP")
     (OUT_DIR / "clp_list.txt").write_text("\n".join(clps), encoding="utf-8")
 
     with sync_playwright() as p:
-        launch_args = [
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-blink-features=AutomationControlled",
-        ]
-
-        profile_dir = Path(".browser_profile")
-        profile_dir.mkdir(parents=True, exist_ok=True)
-
-        context_kwargs = dict(
-            user_data_dir=str(profile_dir),
-            headless=False,
-            args=launch_args,
-            no_viewport=True,
-            locale="es-PE",
-            timezone_id="America/Lima",
-        )
+        launch_args = ["--no-sandbox", "--disable-dev-shm-usage"]
+        browser = p.chromium.launch(headless=False, args=launch_args)
+        context_kwargs = dict(no_viewport=True)
         if PROXY_URL:
             context_kwargs["proxy"] = {"server": PROXY_URL}
-
-        print("[INFO] Usando Chromium parcheado de Patchright con persistent context")
-        context = p.chromium.launch_persistent_context(**context_kwargs)
-
-        page = context.pages[0] if context.pages else context.new_page()
+        context = browser.new_context(**context_kwargs)
+        page = context.new_page()
 
         page.on("console", lambda msg: console_logs.append(f"{msg.type}: {msg.text}"))
 
@@ -492,20 +426,30 @@ def main():
                 except Exception as e:
                     body = {"_parse_error": str(e)}
                 captured_current[ep] = {"url": url, "status": response.status, "json": body}
-                print(f"[NET] {ep}: {response.status} {url}")
+                log(f"[NET] {ep}: {response.status} {url}")
 
         page.on("response", on_response)
 
+        # Diagnóstico de red (sin navegar la página principal)
+        try:
+            resp = context.request.get("https://www.cloudflare.com/cdn-cgi/trace", timeout=15000)
+            if resp.ok:
+                txt = resp.text()
+                lines = [l for l in txt.splitlines() if l.startswith(("warp=", "loc=", "ip=", "colo="))]
+                log(f"[INFO] Network trace: {' '.join(lines)}")
+        except Exception as e:
+            log(f"[WARN] No se pudo leer cdn-cgi/trace: {e}")
+
         if not load_page(page):
-            save_json(OUT_DIR / "fatal.json", {"error": "No se pudo cargar la página inicial"})
-            context.close()
-            raise RuntimeError("No se pudo cargar la página inicial")
+            save_json(OUT_DIR / "fatal.json", {"error": "No se pudo cargar página inicial"})
+            browser.close()
+            raise RuntimeError("No se pudo cargar página inicial")
 
         last_token = ""
         errores_memoria = []
         consecutive_failures = 0
-        total = len(clps)
         aborted = False
+        total = len(clps)
 
         for idx, clp in enumerate(clps, 1):
             raw_path = RAW_DIR / f"{clp}.json"
@@ -513,26 +457,24 @@ def main():
                 try:
                     prev = json.loads(raw_path.read_text(encoding="utf-8"))
                     if prev.get("success"):
-                        print(f"[{idx}/{total}] {clp} ya procesado, skip")
+                        log(f"[{idx}/{total}] {clp} ya procesado, skip")
                         continue
                 except Exception:
                     pass
 
-            print(f"\n[{idx}/{total}] Procesando {clp}...")
+            log(f"\n[{idx}/{total}] Procesando {clp}...")
             try:
-                raw, token = process_one(page, clp, last_token, token_timeout=90)
+                raw, token = process_one(page, clp, last_token)
                 last_token = token
-
                 if raw.get("success"):
-                    ficha = raw.get("ficha") or {}
-                    print(f"[{clp}] OK | {ficha.get('direccion')}")
+                    log(f"[{clp}] OK | {raw['ficha'].get('direccion')}")
                     consecutive_failures = 0
                 else:
-                    print(f"[{clp}] Parcial | endpoints={raw.get('endpoints')}")
+                    log(f"[{clp}] Parcial")
                     errores_memoria.append({"clp": clp, "error": "parcial", "timestamp": raw.get("timestamp", "")})
                     consecutive_failures += 1
             except Exception as e:
-                print(f"[{clp}] ERROR: {e}")
+                log(f"[{clp}] ERROR: {e}")
                 traceback.print_exc()
                 errores_memoria.append({"clp": clp, "error": str(e), "timestamp": datetime.now(ZoneInfo("America/Lima")).isoformat()})
                 consecutive_failures += 1
@@ -544,21 +486,22 @@ def main():
                     pass
 
             if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-                print(f"[FATAL] {consecutive_failures} fallos consecutivos; abortando batch")
+                log(f"[FATAL] {consecutive_failures} fallos consecutivos; abortando")
                 aborted = True
                 break
 
-            if POST_CLP_JITTER_MAX > 0:
-                page.wait_for_timeout(int(random.random() * POST_CLP_JITTER_MAX * 1000))
+            pause = PAUSE_BETWEEN + random.random() * JITTER_MAX
+            log(f"[{clp}] Pausa {pause:.1f}s...")
+            page.wait_for_timeout(int(pause * 1000))
 
         save_json(OUT_DIR / "console_logs.json", console_logs)
-        context.close()
+        browser.close()
 
     consolidate(meta, errores_memoria)
     if errores_memoria:
-        print(f"[WARN] Hubo {len(errores_memoria)} errores/parciales. Revisa out/errors.csv")
+        log(f"[WARN] {len(errores_memoria)} errores/parciales")
     if aborted:
-        print("[WARN] Batch abortado por fallos consecutivos")
+        log("[WARN] Batch abortado por fallos consecutivos")
 
 
 if __name__ == "__main__":
