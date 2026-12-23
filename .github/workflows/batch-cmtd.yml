@@ -1,4 +1,4 @@
-name: Batch CMTD - Arequipa (WARP TUN + Patchright/Chrome v1 + corte quirúrgico)
+name: Batch CMTD - Arequipa (WARP TUN + Patchright Chromium v1)
 
 on:
   workflow_dispatch:
@@ -6,7 +6,11 @@ on:
       max_clps:
         description: "Canary: procesar solo los primeros N CLP (0 = todos)"
         required: false
-        default: "0"
+        default: "5"
+      use_warp:
+        description: "Usar WARP TUN (true) o IP directa del runner (false)"
+        required: false
+        default: "true"
 
 jobs:
   batch-cmtd:
@@ -62,13 +66,15 @@ jobs:
             fonts-liberation
 
       - name: Install Cloudflare WARP
+        if: ${{ inputs.use_warp == 'true' }}
         run: |
           curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
           echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
           sudo apt-get update
           sudo apt-get install -y cloudflare-warp
 
-      - name: Start WARP (TUN, como v1 que funcionó; fallback SOCKS5)
+      - name: Start WARP (TUN)
+        if: ${{ inputs.use_warp == 'true' }}
         run: |
           sudo systemctl start warp-svc || (sudo warp-svc > /tmp/warp-svc.log 2>&1 &)
           sleep 5
@@ -116,17 +122,19 @@ jobs:
           pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Install Chromium for Patchright (fallback)
+      - name: Install Chromium for Patchright
         run: python -m patchright install chromium
 
       - name: Run batch scraper under Xvfb
         env:
           EXCEL_PATH: "data/clp_arequipa.xlsx"
           MAX_CLPS: ${{ inputs.max_clps }}
+          MAX_CONSECUTIVE_FAILURES: ${{ inputs.max_clps == '0' && '10' || '3' }}
+          PYTHONUNBUFFERED: "1"
         run: |
           echo "WARP_MODE=$WARP_MODE | PROXY_URL=$PROXY_URL | EXCEL_PATH=$EXCEL_PATH | MAX_CLPS=$MAX_CLPS"
           set -o pipefail
-          xvfb-run -a --server-args="-screen 0 1366x768x24" python scraper_batch.py 2>&1 | tee scraper_batch.log
+          xvfb-run -a --server-args="-screen 0 1366x768x24" python -u scraper_batch.py 2>&1 | tee scraper_batch.log
 
       - name: Merge varieties from SIIMF Excel
         if: always()
